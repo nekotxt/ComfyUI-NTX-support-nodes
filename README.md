@@ -2361,7 +2361,7 @@ gigabytes. Each run logs the cache's item count and size.
 
 | Input | Type | Description |
 |---|---|---|
-| `media` | NTX_MEDIA_REFS | The bundle of a MediaLoader node. |
+| `media` | NTX_MEDIA_REFS or DICT | The bundle of a MediaLoader node, decoded here; or a pipe already holding the decoded media (e.g. from **MediaToPipe**), whose `picture_N` / `video_N` / `video_audio_N` / `audio_N` keys are output as they are. |
 | `rows` | INT (hidden) | Rows of slots the outputs cover (`1` to `10`, default `3`); managed by the frontend through the **Add slots** / **Remove slots** buttons, not edited by hand. |
 
 ### Outputs

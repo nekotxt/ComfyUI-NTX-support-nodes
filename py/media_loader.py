@@ -583,6 +583,11 @@ def media_to_pipe(node: str, media, pipe: dict | None = None, keys: list[str] | 
     log_media_cache_stats()
     return pipe
 
+# a media bundle (NTX_MEDIA_REFS) rather than a pipe (DICT) : both are dicts, but only a bundle has
+# the kinds of slots and the tags as keys
+def is_media_bundle(media) -> bool:
+    return isinstance(media, dict) and ("tags" in media or any(kind in media for kind in PARSER_KINDS))
+
 class MediaSplitter(io.ComfyNode):
     """Split a media bundle into one output per slot.
 
@@ -590,6 +595,9 @@ class MediaSplitter(io.ComfyNode):
     (rotation, mirrors, crop, maximum size for the frames ; the kept span for videos and
     audios) and the result is delivered on the output of its slot. The outputs of the empty
     slots, and of the slots switched off on the loader, are None.
+
+    The input may also be a pipe (DICT) holding the decoded media under the same keys (picture_N,
+    video_N, video_audio_N, audio_N), as a Media To Pipe gives it : its keys are output as they are.
 
     The decoded media are kept in a cache shared by every splitter (see cached_media), keyed by
     file and edits, so that several splitters fed by the same loader decode each file once ;
@@ -606,7 +614,9 @@ class MediaSplitter(io.ComfyNode):
                         "applied. The outputs of the empty slots, and of the slots switched off on the loader, are None.",
             category=f"{ADDON_CATEGORY}/images",
             inputs=[
-                MEDIA_REFS_TYPE.Input("media", tooltip="The media bundle of a Media Loader node."),
+                io.MultiType.Input("media", types=[MEDIA_REFS_TYPE, DICT_TYPE],
+                                   tooltip="The media bundle of a Media Loader node, or a pipe already holding the decoded "
+                                           "media (from a Media To Pipe node)."),
                 # the rows of slots the outputs cover ; the frontend edits it with its Add / Remove slots buttons
                 io.Int.Input("rows", default=DEFAULT_SPLIT_ROWS, min=1, max=MAX_SPLIT_ROWS, socketless=True),
             ],
@@ -620,8 +630,12 @@ class MediaSplitter(io.ComfyNode):
         # the slots decoded into a pipe, keyed by the output names of the layout (picture_N,
         # video_N, video_audio_N, audio_N) ; the slots switched off have no key, as if they were empty
         # (only the slots of the layout's rows)
+        # a pipe (DICT) is used as it is ; a media bundle has its kinds of slots and its tags as keys
         layout = split_layout(rows)
-        pipe = media_to_pipe("MediaSplitter", media, keys=[name for name, _, _ in layout])
+        if is_media_bundle(media):
+            pipe = media_to_pipe("MediaSplitter", media, keys=[name for name, _, _ in layout])
+        else:
+            pipe = media if isinstance(media, dict) else {}
 
         # the outputs of the layout, None for an empty slot, then None on the unused ones
         outputs = [pipe.get(name) for name, _, _ in layout]
