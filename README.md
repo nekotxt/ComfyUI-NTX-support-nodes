@@ -352,14 +352,53 @@ The `loras_data` widget is replaced by a custom LoRA list UI:
 - **+ Add LoRA** appends a row; **right-click on a row** offers *Delete*, *Move up*, *Move down*
   plus the stack-level actions; **right-click elsewhere** on the widget (header, add button)
   opens the stack-level menu directly: *Enable all*, *Disable all*, *Remove disabled*,
-  *Copy stack as text* and *Paste from text*.
+  *Copy stack as text*, *Paste from text*, *Save preset…* and *Load preset…*.
 - **Copy stack as text** puts the enabled rows on the clipboard in `<lora:name:model[:clip]>`
   format (one per line); **Paste from text** parses any text containing such tags and appends
   the entries, matching names against the known list (a missing extension defaults to
   `.safetensors`, and bare basenames are resolved against subfolders).
 
+#### Presets
+
+A preset is a named set of LoRAs (with their on/off state and strengths) plus the *Common
+strength* flag and an optional note. Presets are stored in
+`input/ntx_data/lora_Stack_presets.yaml` and are reached from the node's right-click menu or
+the widget's own stack-level menu:
+
+- **Save preset…** — step 1 asks for the preset name and an optional (multi-line) note. A name
+  that already exists (names are case-insensitive) is flagged, its note is pre-filled, and the
+  final button becomes **Overwrite**. Step 2 lists the node's LoRAs as checkboxes, each showing
+  its name, on/off state and strengths, all ticked by default (*All* / *None* buttons); only
+  the ticked ones are saved.
+- **Load preset…** — lists the saved presets (📝 marks the ones with a note, shown as tooltip)
+  with a preview of the selected one's note and LoRAs. With **Overwrite** ticked (default) the
+  preset replaces the node's LoRAs and its *Common strength* value; unticked, the preset's
+  LoRAs are appended and *Common strength* is left unchanged. Double-click or Enter loads,
+  ↑/↓ move the selection. **Rename…** renames the selected preset (refusing a name taken by
+  another one) and **Delete** removes it after a second *Confirm delete* click.
+
+When a preset saved with *Common strength* on is loaded, the clip strengths of its LoRAs are set
+to their model strengths, so they behave the same when appended to a node without common
+strength. LoRAs missing from the loras folder are loaded anyway and get the usual red outline.
+
+The file can also be edited by hand (it is re-read every time a dialog opens):
+
+```yaml
+Portrait set:
+    note: |-
+        Soft skin + film grain.
+        Works best at 30 steps.
+    commonStrength: true
+    loras:
+      - name: style/foo.safetensors
+        enabled: true
+        modelStrength: 0.8
+        clipStrength: 0.8
+```
+
 Right-click menu options on the node:
 
+- **Save preset…** / **Load preset…** — see *Presets* above.
 - **Rebuild LoraStack UI** — recreates the custom widget in place (recovery for the rare
   case where the node deserialises with the raw-JSON fallback widget).
 - **Reload Lora List from disk** — re-scans the loras folder on the backend and rebuilds

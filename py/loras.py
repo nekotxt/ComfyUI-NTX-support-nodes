@@ -10,7 +10,11 @@ import re
 from pathlib import Path
 from typing_extensions import override
 
-from ..config_variables import ADDON_NAME, ADDON_PREFIX, ADDON_CATEGORY, API_PREFIX, MODELS_DIR, MAX_CACHED_LORAS, DOWNLOAD_MISSING_LORAS, CLOUD_STORAGE_ID
+from ruamel.yaml import YAML
+from ruamel.yaml.comments import CommentedMap
+from ruamel.yaml.scalarstring import LiteralScalarString
+
+from ..config_variables import ADDON_NAME, ADDON_PREFIX, ADDON_CATEGORY, API_PREFIX, MODELS_DIR, MAX_CACHED_LORAS, DOWNLOAD_MISSING_LORAS, CLOUD_STORAGE_ID, SETTINGS_SOLVER
 from .logging import logger
 from .utils import clone_data, download_file_from_cloud, load_list_loras, find_model_file, notify_user, LORA_STACK_TYPE
 
@@ -85,6 +89,229 @@ def format_lora_as_string(lora_name, strength_model, strength_clip, compact_form
             return f"<lora:{lora_name}:{strength_model}:{strength_clip}>"
     else:
         return f"<lora:{lora_name}:{strength_model}:{strength_clip}>"
+
+# ===== LoRA STACK PRESETS =================================================================================================================
+
+# Named sets of LoRAs the LoraStack node can save and load (RMB menu), stored in
+# input/ntx_data/lora_Stack_presets.yaml. Every top-level key is a preset name;
+# the entries use the same keys as the node's loras_data state, e.g.
+#
+#   Portrait set:
+#       note: |
+#           Soft skin + film grain.
+#       commonStrength: true
+#       loras:
+#         - name: style/foo.safetensors
+#           enabled: true
+#           modelStrength: 0.8
+#           clipStrength: 0.8
+#
+# note is optional. Preset names are matched case-insensitively everywhere, so
+# "portrait set" and "Portrait set" are the same preset.
+LORA_PRESETS_FILE = SETTINGS_SOLVER.solve_path("lora_Stack_presets.yaml", force_user=True)
+
+def _lora_presets_yaml():
+    # round-trip mode keeps the comments and the key order of a hand-edited file
+    yaml = YAML(typ="rt")
+    yaml.indent(mapping=4, sequence=4, offset=2)
+    return yaml
+
+def _read_lora_presets_yaml():
+    """The raw parsed presets file, as (ok, mapping). ok is False when the file is
+    there but could not be read or makes no sense; the mapping is None when there
+    is nothing in it (no file, or an empty one)."""
+    if not LORA_PRESETS_FILE.is_file():
+        return (True, None)
+
+    try:
+        with open(LORA_PRESETS_FILE, "r", encoding="utf-8") as f:
+            data = _lora_presets_yaml().load(f)
+    except Exception as e:
+        logger.warning(f"LoraStack : could not read {LORA_PRESETS_FILE.name} : {e}")
+        return (False, None)
+
+    if data is not None and not isinstance(data, dict):
+        logger.warning(f"LoraStack : {LORA_PRESETS_FILE.name} must map preset names to presets")
+        return (False, None)
+    return (True, data)
+
+def _write_lora_presets_yaml(data):
+    """Write the mapping back to LORA_PRESETS_FILE. Returns (ok, error message)."""
+    try:
+        LORA_PRESETS_FILE.parent.mkdir(parents=True, exist_ok=True)
+        with open(LORA_PRESETS_FILE, "w", encoding="utf-8") as f:
+            _lora_presets_yaml().dump(data, f)
+    except Exception as e:
+        logger.warning(f"LoraStack : could not write {LORA_PRESETS_FILE.name} : {e}")
+        return (False, f"could not save : {e}")
+    return (True, "")
+
+def _find_lora_preset_key(data, name):
+    """The key of the preset called `name` (case-insensitive), or None."""
+    if not isinstance(data, dict):
+        return None
+    name = name.lower()
+    return next((k for k in data if str(k).strip().lower() == name), None)
+
+def _valid_preset_name(name):
+    name = str(name or "").strip()
+    if not name or any(c in name for c in "\r\n"):
+        return None
+    return name
+
+def _to_float(value, default=1.0):
+    try:
+        return round(float(value), 4)
+    except (TypeError, ValueError):
+        return default
+
+def _clean_lora_entry(entry):
+    """A {name, enabled, modelStrength, clipStrength} dict, or None for an unusable entry."""
+    if not isinstance(entry, dict):
+        return None
+    name = str(entry.get("name") or "").strip()
+    if not name or name == "none":
+        return None
+    model_str = _to_float(entry.get("modelStrength", 1.0))
+    return {
+        "name": name,
+        "enabled": bool(entry.get("enabled", True)),
+        "modelStrength": model_str,
+        "clipStrength": _to_float(entry.get("clipStrength", model_str), model_str),
+    }
+
+def load_lora_stack_presets():
+    """The presets as an ordered list of
+    [{"name", "note", "commonStrength", "loras": [{name, enabled, modelStrength, clipStrength}, ...]}, ...].
+
+    Read from disk on every call so hand edits show up without a restart. A
+    missing file or a broken entry is not an error, it just yields fewer presets;
+    a file that cannot be parsed at all yields none."""
+    (_ok, data) = _read_lora_presets_yaml()
+    if not isinstance(data, dict):
+        return []
+
+    presets = []
+    for name, value in data.items():
+        name = str(name).strip()
+        if not name:
+            continue
+        if not isinstance(value, dict):
+            logger.warning(f"LoraStack : preset '{name}' is not a mapping, skipped")
+            continue
+        loras = value.get("loras")
+        loras = [e for e in (_clean_lora_entry(e) for e in loras) if e] if isinstance(loras, list) else []
+        note = value.get("note")
+        presets.append({
+            "name": name,
+            "note": "" if note is None else str(note).rstrip(),
+            "commonStrength": bool(value.get("commonStrength", False)),
+            "loras": loras,
+        })
+
+    return presets
+
+def save_lora_stack_preset(name, preset, overwrite=False):
+    """Add (or replace) one named preset, keeping the others.
+
+    Returns (ok, status, name); the returned name is the one actually used, which
+    for an overwrite is the spelling already in the file. status is "saved",
+    "exists" (name taken and overwrite not set) or an error message."""
+    name = _valid_preset_name(name)
+    if name is None:
+        return (False, "invalid name", "")
+    if not isinstance(preset, dict):
+        return (False, "invalid preset", name)
+
+    loras = preset.get("loras")
+    loras = [e for e in (_clean_lora_entry(e) for e in loras) if e] if isinstance(loras, list) else []
+    if not loras:
+        return (False, "no loras", name)
+
+    (ok, data) = _read_lora_presets_yaml()
+    if not ok:
+        # unreadable file: refuse rather than overwrite something we failed to parse
+        return (False, f"could not read {LORA_PRESETS_FILE.name}", name)
+    if data is None:
+        data = CommentedMap()
+
+    existing = _find_lora_preset_key(data, name)
+    if existing is not None:
+        if not overwrite:
+            return (False, "exists", str(existing))
+        name = str(existing)
+
+    entry = CommentedMap()
+    note = str(preset.get("note") or "").rstrip()
+    if note:
+        # multi-line notes are written as a "|" block, readable in a text editor
+        entry["note"] = LiteralScalarString(note) if "\n" in note else note
+    entry["commonStrength"] = bool(preset.get("commonStrength", False))
+    entry["loras"] = [CommentedMap(e) for e in loras]
+    # assigning to an existing key keeps its position in the file
+    data[existing if existing is not None else name] = entry
+
+    (ok, error) = _write_lora_presets_yaml(data)
+    if not ok:
+        return (False, error, name)
+
+    logger.info(f"LoraStack : preset '{name}' saved ({len(loras)} loras)")
+    return (True, "saved", name)
+
+def delete_lora_stack_preset(name):
+    """Remove one preset. Returns (ok, status); status is "deleted", "not found"
+    or an error message."""
+    name = _valid_preset_name(name)
+    if name is None:
+        return (False, "invalid name")
+
+    (ok, data) = _read_lora_presets_yaml()
+    if not ok:
+        return (False, f"could not read {LORA_PRESETS_FILE.name}")
+    key = _find_lora_preset_key(data, name)
+    if key is None:
+        return (False, "not found")
+
+    del data[key]
+    (ok, error) = _write_lora_presets_yaml(data)
+    if not ok:
+        return (False, error)
+
+    logger.info(f"LoraStack : preset '{key}' deleted")
+    return (True, "deleted")
+
+def rename_lora_stack_preset(old_name, new_name):
+    """Rename one preset, keeping its position in the file. Returns
+    (ok, status, name); status is "renamed", "not found", "exists" (the new name
+    belongs to another preset), "invalid name" or an error message. A change of
+    case only ("portrait" -> "Portrait") is allowed."""
+    old_name = _valid_preset_name(old_name)
+    new_name = _valid_preset_name(new_name)
+    if old_name is None or new_name is None:
+        return (False, "invalid name", new_name or "")
+
+    (ok, data) = _read_lora_presets_yaml()
+    if not ok:
+        return (False, f"could not read {LORA_PRESETS_FILE.name}", new_name)
+    old_key = _find_lora_preset_key(data, old_name)
+    if old_key is None:
+        return (False, "not found", new_name)
+    other = _find_lora_preset_key(data, new_name)
+    if other is not None and other != old_key:
+        return (False, "exists", str(other))
+    if str(old_key) == new_name:
+        return (True, "renamed", new_name)
+
+    position = list(data.keys()).index(old_key)
+    value = data.pop(old_key)
+    data.insert(position, new_name, value)
+
+    (ok, error) = _write_lora_presets_yaml(data)
+    if not ok:
+        return (False, error, new_name)
+
+    logger.info(f"LoraStack : preset '{old_key}' renamed to '{new_name}'")
+    return (True, "renamed", new_name)
 
 # ===== NODES ==============================================================================================================================
 
@@ -386,3 +613,35 @@ async def reload_loras_list(request):
     # drop folder_paths' cached scan so the list is rebuilt from disk
     folder_paths.filename_list_cache.pop("loras", None)
     return web.json_response(load_list_loras())
+
+# Support routes for LoraStack presets
+
+async def _request_json(request):
+    try:
+        data = await request.json()
+    except Exception:
+        data = None
+    return data if isinstance(data, dict) else {}
+
+@PromptServer.instance.routes.get(f"/{API_PREFIX}/load_lora_stack_presets")
+async def load_lora_stack_presets_route(request):
+    return web.json_response(load_lora_stack_presets())
+
+@PromptServer.instance.routes.post(f"/{API_PREFIX}/save_lora_stack_preset")
+async def save_lora_stack_preset_route(request):
+    data = await _request_json(request)
+    (ok, status, name) = save_lora_stack_preset(
+        data.get("name"), data.get("preset"), bool(data.get("overwrite", False)))
+    return web.json_response({"ok": ok, "status": status, "name": name})
+
+@PromptServer.instance.routes.post(f"/{API_PREFIX}/delete_lora_stack_preset")
+async def delete_lora_stack_preset_route(request):
+    data = await _request_json(request)
+    (ok, status) = delete_lora_stack_preset(data.get("name"))
+    return web.json_response({"ok": ok, "status": status})
+
+@PromptServer.instance.routes.post(f"/{API_PREFIX}/rename_lora_stack_preset")
+async def rename_lora_stack_preset_route(request):
+    data = await _request_json(request)
+    (ok, status, name) = rename_lora_stack_preset(data.get("old_name"), data.get("new_name"))
+    return web.json_response({"ok": ok, "status": status, "name": name})

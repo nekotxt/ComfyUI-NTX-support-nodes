@@ -499,6 +499,171 @@ const CSS = `
     opacity: 0.4;
     cursor: default;
 }
+
+/* ── Preset dialogs (Save preset / Load preset) ───────────────────────────── */
+/* built on the tree dialog's overlay, panel, title and button styles */
+.cll-tree-dlg.cll-preset-dlg {
+    width: 500px;
+    height: auto;
+    max-height: 80vh;
+}
+
+.cll-tree-dlg.cll-preset-dlg.tall {
+    height: 70vh;
+}
+
+.cll-preset-step {
+    display: flex;
+    flex-direction: column;
+    gap: 6px;
+    padding: 10px 12px;
+    flex: 1 1 auto;
+    min-height: 0;
+}
+
+.cll-preset-lbl {
+    font-size: 11px;
+    color: #999;
+    user-select: none;
+}
+
+.cll-preset-input,
+.cll-preset-note {
+    width: 100%;
+    box-sizing: border-box;
+    padding: 5px 7px;
+    background: #252525;
+    color: #ddd;
+    border: 1px solid #444;
+    border-radius: 3px;
+    font-family: sans-serif;
+    font-size: 12px;
+    outline: none;
+}
+
+.cll-preset-input:focus,
+.cll-preset-note:focus {
+    border-color: #4a90d9;
+}
+
+.cll-preset-note {
+    resize: vertical;
+    min-height: 60px;
+}
+
+.cll-preset-msg {
+    min-height: 15px;
+    font-size: 11px;
+    color: #d98a4a;
+}
+
+.cll-preset-msg.error {
+    color: #d96a6a;
+}
+
+.cll-preset-list {
+    flex: 1 1 auto;
+    min-height: 60px;
+    overflow: auto;
+    border: 1px solid #3a3a3a;
+    border-radius: 3px;
+    padding: 2px 0;
+}
+
+.cll-preset-row {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 4px 8px;
+    cursor: pointer;
+    user-select: none;
+}
+
+.cll-preset-row:hover {
+    background: #333;
+}
+
+.cll-preset-row.selected {
+    background: #2a4a6a;
+    color: #fff;
+}
+
+.cll-preset-row.off .cll-preset-name {
+    opacity: 0.55;
+}
+
+.cll-preset-name {
+    flex: 1 1 auto;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.cll-preset-badge {
+    flex: 0 0 auto;
+    padding: 0 6px;
+    border-radius: 7px;
+    font-size: 10px;
+    line-height: 14px;
+    background: #444;
+    color: #aaa;
+}
+
+.cll-preset-badge.on {
+    background: #2a5a8a;
+    color: #e0eefc;
+}
+
+.cll-preset-str {
+    flex: 0 0 auto;
+    font-size: 11px;
+    color: #999;
+    font-variant-numeric: tabular-nums;
+    white-space: nowrap;
+}
+
+.cll-preset-tools {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+}
+
+.cll-preset-tools .cll-tree-btn,
+.cll-preset-rename .cll-tree-btn {
+    padding: 2px 10px;
+    font-size: 11px;
+}
+
+.cll-preset-rename {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+}
+
+.cll-preset-preview {
+    flex: 0 1 auto;
+    max-height: 35%;
+    overflow: auto;
+    border-top: 1px solid #3a3a3a;
+    padding-top: 6px;
+}
+
+.cll-preset-note-view {
+    white-space: pre-wrap;
+    color: #bbb;
+    font-style: italic;
+    margin-bottom: 6px;
+}
+
+.cll-preset-check {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    user-select: none;
+    cursor: pointer;
+    font-size: 12px;
+}
 `;
 
 let _stylesInjected = false;
@@ -599,6 +764,517 @@ function reloadLoraList() {
 // "ILL\\aaa.safetensors" matches "ill/aaa.safetensors".
 function normLoraKey(name) {
     return String(name ?? "").replace(/\\/g, "/").toLowerCase();
+}
+
+function toast(severity, summary, detail) {
+    try { app.extensionManager?.toast?.add({ severity, summary, detail, life: 4000 }); }
+    catch { console.log(`[LoraStack] ${summary}: ${detail}`); }
+}
+
+// ── LoRA stack presets ────────────────────────────────────────────────────────
+// Named sets of LoRAs kept in input/ntx_data/lora_Stack_presets.yaml and served
+// by py/loras.py. A preset is {name, note, commonStrength, loras: [...]}, the
+// loras using the same keys as the node state. Names are case-insensitive on the
+// server, so every name check here compares lowercased names too.
+
+const presetKey = name => String(name ?? "").trim().toLowerCase();
+
+async function fetchPresets() {
+    const r = await fetch(`/${API_PREFIX}/load_lora_stack_presets`);
+    if (!r.ok) throw new Error(`load_lora_stack_presets HTTP ${r.status}`);
+    return await r.json();
+}
+
+// POST to one of the preset routes; always resolves to {ok, status, ...}
+async function postPreset(route, body) {
+    try {
+        const r = await fetch(`/${API_PREFIX}/${route}`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(body),
+        });
+        if (!r.ok) return { ok: false, status: `HTTP ${r.status}` };
+        return await r.json();
+    } catch (err) {
+        return { ok: false, status: String(err?.message ?? err) };
+    }
+}
+
+// One LoRA as a list row: name, on/off badge, M (and C unless common strength).
+function buildPresetLoraRow(lora, commonStrength) {
+    const row = document.createElement("div");
+    row.className = "cll-preset-row" + (lora.enabled ? "" : " off");
+
+    const name = document.createElement("span");
+    name.className = "cll-preset-name";
+    name.textContent = lora.name;
+    name.title = lora.name;
+
+    const badge = document.createElement("span");
+    badge.className = "cll-preset-badge" + (lora.enabled ? " on" : "");
+    badge.textContent = lora.enabled ? "on" : "off";
+
+    const m = (+(lora.modelStrength ?? 1)).toFixed(2);
+    const c = (+(lora.clipStrength ?? lora.modelStrength ?? 1)).toFixed(2);
+    const str = document.createElement("span");
+    str.className = "cll-preset-str";
+    str.textContent = commonStrength ? `M ${m}` : `M ${m}  C ${c}`;
+
+    row.append(name, badge, str);
+    return row;
+}
+
+// Shared overlay + panel scaffolding of the two preset dialogs. onKey receives
+// every keydown while the dialog is open (capture phase, so the graph canvas
+// never sees them); close() removes the dialog and the key handler.
+function openPresetOverlay(titleText, onKey, tall = false) {
+    injectStyles();
+    document.querySelector(".cll-tree-overlay")?.remove();
+
+    const overlay = document.createElement("div");
+    overlay.className = "cll-tree-overlay";
+
+    const dlg = document.createElement("div");
+    dlg.className = "cll-tree-dlg cll-preset-dlg" + (tall ? " tall" : "");
+    overlay.appendChild(dlg);
+
+    const title = document.createElement("div");
+    title.className = "cll-tree-title";
+    title.textContent = titleText;
+    dlg.appendChild(title);
+
+    const btns = document.createElement("div");
+    btns.className = "cll-tree-btns";
+
+    const keyHandler = e => onKey(e);
+    function close() {
+        overlay.remove();
+        document.removeEventListener("keydown", keyHandler, true);
+    }
+    overlay.addEventListener("mousedown", e => { if (e.target === overlay) close(); });
+    document.addEventListener("keydown", keyHandler, true);
+
+    return { overlay, dlg, btns, close, show() { dlg.appendChild(btns); document.body.appendChild(overlay); } };
+}
+
+function makeBtn(text, cls = "") {
+    const b = document.createElement("button");
+    b.className = "cll-tree-btn" + (cls ? " " + cls : "");
+    b.textContent = text;
+    return b;
+}
+
+// Save dialog. Step 1 asks for the name (flagging an existing one, which the
+// final button then overwrites) and an optional note; step 2 lists the node's
+// LoRAs as checkboxes, all ticked, to choose which ones go into the preset.
+async function openSavePresetDialog(state) {
+    const candidates = state.loras.filter(l => l.name && l.name !== "none");
+    if (!candidates.length) { toast("warn", "Save preset", "The node has no LoRAs to save"); return; }
+
+    // the existing presets give the name check and the note of a preset being overwritten
+    let existing = [];
+    try { existing = await fetchPresets(); } catch { /* the server still refuses a taken name */ }
+    const findExisting = name => existing.find(p => presetKey(p.name) === presetKey(name));
+
+    let step = 1;
+    let forceOverwrite = false;   // set when the server reports a name taken after the dialog opened
+    let noteTouched = false;      // once the user types a note, it is no longer auto-filled
+
+    const ui = openPresetOverlay("Save LoRA preset", onKey);
+
+    // ── step 1: name + note
+    const step1 = document.createElement("div");
+    step1.className = "cll-preset-step";
+
+    const nameLbl = document.createElement("div");
+    nameLbl.className = "cll-preset-lbl";
+    nameLbl.textContent = "Preset name";
+    const nameEl = document.createElement("input");
+    nameEl.className = "cll-preset-input";
+    nameEl.type = "text";
+    nameEl.setAttribute("autocomplete", "off");
+
+    const noteLbl = document.createElement("div");
+    noteLbl.className = "cll-preset-lbl";
+    noteLbl.textContent = "Note (optional)";
+    const noteEl = document.createElement("textarea");
+    noteEl.className = "cll-preset-note";
+    noteEl.rows = 4;
+
+    const msg1 = document.createElement("div");
+    msg1.className = "cll-preset-msg";
+    step1.append(nameLbl, nameEl, noteLbl, noteEl, msg1);
+
+    // ── step 2: LoRA selection
+    const step2 = document.createElement("div");
+    step2.className = "cll-preset-step";
+    step2.style.display = "none";
+
+    const tools = document.createElement("div");
+    tools.className = "cll-preset-tools";
+    const selLbl = document.createElement("span");
+    selLbl.className = "cll-preset-lbl";
+    selLbl.style.flex = "1 1 auto";
+    selLbl.textContent = "LoRAs to save";
+    const allBtn = makeBtn("All");
+    const noneBtn = makeBtn("None");
+    tools.append(selLbl, allBtn, noneBtn);
+
+    const list = document.createElement("div");
+    list.className = "cll-preset-list";
+    const checks = candidates.map(lora => {
+        const row = buildPresetLoraRow(lora, state.commonStrength);
+        const chk = document.createElement("input");
+        chk.type = "checkbox";
+        chk.checked = true;
+        row.prepend(chk);
+        row.addEventListener("click", e => {
+            if (e.target !== chk) chk.checked = !chk.checked;
+            updateButtons();
+        });
+        list.appendChild(row);
+        return chk;
+    });
+
+    const msg2 = document.createElement("div");
+    msg2.className = "cll-preset-msg";
+    step2.append(tools, list, msg2);
+
+    ui.dlg.append(step1, step2);
+
+    // ── buttons
+    const backBtn = makeBtn("Back");
+    const spacer = document.createElement("span");
+    spacer.style.flex = "1 1 auto";
+    const cancelBtn = makeBtn("Cancel");
+    const okBtn = makeBtn("Next", "primary");
+    ui.btns.append(backBtn, spacer, cancelBtn, okBtn);
+
+    function isOverwrite() {
+        return forceOverwrite || !!findExisting(nameEl.value);
+    }
+
+    function updateButtons() {
+        backBtn.style.display = step === 2 ? "" : "none";
+        if (step === 1) {
+            okBtn.textContent = "Next";
+            okBtn.disabled = !nameEl.value.trim();
+        } else {
+            okBtn.textContent = isOverwrite() ? "Overwrite" : "Save";
+            okBtn.disabled = !checks.some(c => c.checked);
+        }
+    }
+
+    function onNameInput() {
+        forceOverwrite = false;
+        const match = findExisting(nameEl.value);
+        msg1.className = "cll-preset-msg";
+        msg1.textContent = match ? `"${match.name}" already exists: saving will overwrite it.` : "";
+        if (!noteTouched) noteEl.value = match?.note ?? "";
+        updateButtons();
+    }
+
+    function goTo(n) {
+        step = n;
+        step1.style.display = n === 1 ? "" : "none";
+        step2.style.display = n === 2 ? "" : "none";
+        msg2.textContent = "";
+        updateButtons();
+        (n === 1 ? nameEl : okBtn).focus();
+    }
+
+    async function save() {
+        const selected = candidates.filter((_, i) => checks[i].checked);
+        if (!selected.length) return;
+        okBtn.disabled = true;
+        const result = await postPreset("save_lora_stack_preset", {
+            name: nameEl.value.trim(),
+            overwrite: isOverwrite(),
+            preset: {
+                note: noteEl.value,
+                commonStrength: !!state.commonStrength,
+                loras: selected.map(l => ({
+                    name: l.name,
+                    enabled: !!l.enabled,
+                    modelStrength: l.modelStrength ?? 1,
+                    clipStrength: l.clipStrength ?? l.modelStrength ?? 1,
+                })),
+            },
+        });
+        if (result?.ok) {
+            ui.close();
+            toast("success", "Save preset",
+                `Preset "${result.name}" saved (${selected.length} LoRA${selected.length === 1 ? "" : "s"})`);
+            return;
+        }
+        if (result?.status === "exists") {
+            // saved from elsewhere since the dialog opened: ask for an explicit overwrite
+            forceOverwrite = true;
+            msg2.className = "cll-preset-msg";
+            msg2.textContent = `"${result.name}" already exists: press Overwrite to replace it.`;
+        } else {
+            msg2.className = "cll-preset-msg error";
+            msg2.textContent = `Could not save: ${result?.status ?? "unknown error"}`;
+        }
+        updateButtons();
+    }
+
+    function onOk() {
+        if (okBtn.disabled) return;
+        if (step === 1) goTo(2);
+        else save();
+    }
+
+    function onKey(e) {
+        if (e.key === "Escape") {
+            e.preventDefault(); e.stopPropagation(); ui.close();
+        } else if (e.key === "Enter" && e.target !== noteEl && e.target?.tagName !== "BUTTON") {
+            e.preventDefault(); e.stopPropagation(); onOk();
+        }
+    }
+
+    nameEl.addEventListener("input", onNameInput);
+    noteEl.addEventListener("input", () => { noteTouched = true; });
+    allBtn.addEventListener("click", () => { checks.forEach(c => { c.checked = true; }); updateButtons(); });
+    noneBtn.addEventListener("click", () => { checks.forEach(c => { c.checked = false; }); updateButtons(); });
+    backBtn.addEventListener("click", () => goTo(1));
+    cancelBtn.addEventListener("click", ui.close);
+    okBtn.addEventListener("click", onOk);
+
+    ui.show();
+    goTo(1);
+}
+
+// Load / manage dialog: pick a preset (its note and LoRAs are previewed), then
+// Load it into the node with or without overwriting the current list. Rename
+// and Delete act on the selected preset and refresh the list in place.
+async function openLoadPresetDialog(onLoad) {
+    let presets;
+    try { presets = await fetchPresets(); }
+    catch (err) { toast("error", "Load preset", `Could not read the presets: ${err?.message ?? err}`); return; }
+    if (!presets.length) { toast("info", "Load preset", "No presets saved yet"); return; }
+
+    let selected = 0;
+    let deleteArmed = false;
+    let renaming = false;
+
+    const ui = openPresetOverlay("Load LoRA preset", onKey, true);
+
+    const body = document.createElement("div");
+    body.className = "cll-preset-step";
+
+    // inline rename bar, hidden until Rename… is pressed
+    const renameBar = document.createElement("div");
+    renameBar.className = "cll-preset-rename";
+    renameBar.style.display = "none";
+    const renameEl = document.createElement("input");
+    renameEl.className = "cll-preset-input";
+    renameEl.type = "text";
+    renameEl.setAttribute("autocomplete", "off");
+    const renameOk = makeBtn("Rename", "primary");
+    const renameCancel = makeBtn("Cancel");
+    renameBar.append(renameEl, renameOk, renameCancel);
+
+    const list = document.createElement("div");
+    list.className = "cll-preset-list";
+
+    const msg = document.createElement("div");
+    msg.className = "cll-preset-msg";
+
+    const preview = document.createElement("div");
+    preview.className = "cll-preset-preview";
+
+    body.append(renameBar, list, msg, preview);
+    ui.dlg.appendChild(body);
+
+    const renameBtn = makeBtn("Rename…");
+    const deleteBtn = makeBtn("Delete");
+    const spacer = document.createElement("span");
+    spacer.style.flex = "1 1 auto";
+    const owLabel = document.createElement("label");
+    owLabel.className = "cll-preset-check";
+    owLabel.title = "On: replace the node's LoRAs and Common strength. Off: add the preset's LoRAs after the existing ones.";
+    const owChk = document.createElement("input");
+    owChk.type = "checkbox";
+    owChk.checked = true;
+    owLabel.append(owChk, document.createTextNode("Overwrite"));
+    const cancelBtn = makeBtn("Cancel");
+    const loadBtn = makeBtn("Load", "primary");
+    ui.btns.append(renameBtn, deleteBtn, spacer, owLabel, cancelBtn, loadBtn);
+
+    function setMessage(text, error = false) {
+        msg.className = "cll-preset-msg" + (error ? " error" : "");
+        msg.textContent = text;
+    }
+
+    function renderPreview() {
+        preview.innerHTML = "";
+        const p = presets[selected];
+        if (!p) return;
+        if (p.note) {
+            const note = document.createElement("div");
+            note.className = "cll-preset-note-view";
+            note.textContent = p.note;
+            preview.appendChild(note);
+        }
+        const lbl = document.createElement("div");
+        lbl.className = "cll-preset-lbl";
+        lbl.textContent = `${p.loras.length} LoRA${p.loras.length === 1 ? "" : "s"}` +
+            (p.commonStrength ? ", common strength" : "");
+        preview.appendChild(lbl);
+        for (const lora of p.loras) preview.appendChild(buildPresetLoraRow(lora, p.commonStrength));
+    }
+
+    function render() {
+        list.innerHTML = "";
+        if (!presets.length) {
+            const empty = document.createElement("div");
+            empty.className = "cll-preset-row";
+            empty.style.cursor = "default";
+            empty.textContent = "No presets";
+            list.appendChild(empty);
+        }
+        presets.forEach((p, i) => {
+            const row = document.createElement("div");
+            row.className = "cll-preset-row" + (i === selected ? " selected" : "");
+            const name = document.createElement("span");
+            name.className = "cll-preset-name";
+            name.textContent = p.note ? `${p.name}  📝` : p.name;
+            const count = document.createElement("span");
+            count.className = "cll-preset-str";
+            count.textContent = String(p.loras.length);
+            row.append(name, count);
+            if (p.note) row.title = p.note;
+            row.addEventListener("click", () => select(i));
+            row.addEventListener("dblclick", () => { select(i); load(); });
+            list.appendChild(row);
+        });
+        list.querySelector(".selected")?.scrollIntoView({ block: "nearest" });
+
+        const has = !!presets[selected];
+        loadBtn.disabled = !has || renaming;
+        renameBtn.disabled = !has || renaming;
+        deleteBtn.disabled = !has || renaming;
+        deleteBtn.textContent = deleteArmed ? "Confirm delete" : "Delete";
+        renderPreview();
+    }
+
+    function select(i) {
+        if (renaming || i < 0 || i >= presets.length) return;
+        if (i !== selected) deleteArmed = false;
+        selected = i;
+        setMessage("");
+        render();
+    }
+
+    // re-read the file after a change, keeping the selection on `name` if given
+    async function refresh(name, fallbackIndex) {
+        try { presets = await fetchPresets(); }
+        catch (err) { setMessage(`Could not read the presets: ${err?.message ?? err}`, true); presets = []; }
+        const i = name !== undefined ? presets.findIndex(p => presetKey(p.name) === presetKey(name)) : -1;
+        selected = i >= 0 ? i : Math.max(0, Math.min(fallbackIndex ?? 0, presets.length - 1));
+        render();
+    }
+
+    function load() {
+        const p = presets[selected];
+        if (!p || renaming) return;
+        ui.close();
+        onLoad(p, owChk.checked);
+        toast("success", "Load preset",
+            `${owChk.checked ? "Loaded" : "Added"} preset "${p.name}" (${p.loras.length} LoRA${p.loras.length === 1 ? "" : "s"})`);
+    }
+
+    async function doDelete() {
+        const p = presets[selected];
+        if (!p) return;
+        if (!deleteArmed) { deleteArmed = true; render(); return; }
+        deleteArmed = false;
+        const result = await postPreset("delete_lora_stack_preset", { name: p.name });
+        if (result?.ok) setMessage(`Preset "${p.name}" deleted.`);
+        else setMessage(`Could not delete: ${result?.status ?? "unknown error"}`, true);
+        await refresh(undefined, selected);
+    }
+
+    // ── rename
+    function renameConflict() {
+        const name = renameEl.value.trim();
+        if (!name) return "The name cannot be empty.";
+        const other = presets.find((p, i) => i !== selected && presetKey(p.name) === presetKey(name));
+        return other ? `"${other.name}" already exists.` : "";
+    }
+
+    function updateRename() {
+        const conflict = renameConflict();
+        setMessage(conflict, !!conflict);
+        renameOk.disabled = !!conflict;
+    }
+
+    function startRename() {
+        const p = presets[selected];
+        if (!p) return;
+        renaming = true;
+        deleteArmed = false;
+        renameBar.style.display = "";
+        renameEl.value = p.name;
+        updateRename();
+        render();
+        renameEl.focus();
+        renameEl.select();
+    }
+
+    function endRename() {
+        renaming = false;
+        renameBar.style.display = "none";
+        render();
+    }
+
+    async function doRename() {
+        if (renameConflict()) return;
+        const oldName = presets[selected].name;
+        const newName = renameEl.value.trim();
+        renameOk.disabled = true;
+        const result = await postPreset("rename_lora_stack_preset", { old_name: oldName, new_name: newName });
+        if (!result?.ok) {
+            setMessage(result?.status === "exists"
+                ? `"${result.name}" already exists.`
+                : `Could not rename: ${result?.status ?? "unknown error"}`, true);
+            renameOk.disabled = false;
+            return;
+        }
+        renaming = false;
+        renameBar.style.display = "none";
+        setMessage(`Renamed to "${result.name}".`);
+        await refresh(result.name, selected);
+    }
+
+    function onKey(e) {
+        if (renaming && e.target === renameEl) {
+            if (e.key === "Escape") { e.preventDefault(); e.stopPropagation(); setMessage(""); endRename(); }
+            else if (e.key === "Enter") { e.preventDefault(); e.stopPropagation(); doRename(); }
+            return;
+        }
+        if (e.key === "Escape") {
+            e.preventDefault(); e.stopPropagation(); ui.close();
+        } else if (e.key === "Enter" && e.target?.tagName !== "BUTTON") {
+            e.preventDefault(); e.stopPropagation(); load();
+        } else if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+            e.preventDefault(); e.stopPropagation();
+            select(selected + (e.key === "ArrowDown" ? 1 : -1));
+        }
+    }
+
+    renameEl.addEventListener("input", updateRename);
+    renameOk.addEventListener("click", doRename);
+    renameCancel.addEventListener("click", () => { setMessage(""); endRename(); });
+    renameBtn.addEventListener("click", startRename);
+    deleteBtn.addEventListener("click", doDelete);
+    cancelBtn.addEventListener("click", ui.close);
+    loadBtn.addEventListener("click", load);
+
+    ui.show();
+    render();
+    loadBtn.focus();
 }
 
 // ── Pill number widget ────────────────────────────────────────────────────────
@@ -1197,11 +1873,6 @@ function makeLoraWidget(node, inputName, defaultValue) {
 
     // ── Stack-level actions (bulk toggles, copy/paste as <lora:…> text) ──────
 
-    function toast(severity, summary, detail) {
-        try { app.extensionManager?.toast?.add({ severity, summary, detail, life: 4000 }); }
-        catch { console.log(`[LoraStack] ${summary}: ${detail}`); }
-    }
-
     function formatLoraAsText(lora) {
         const m = +(lora.modelStrength ?? 1).toFixed(2);
         const c = state.commonStrength ? m : +(lora.clipStrength ?? 1).toFixed(2);
@@ -1267,6 +1938,42 @@ function makeLoraWidget(node, inputName, defaultValue) {
         toast("success", "Paste LoRAs", `Added ${entries.length} LoRA${entries.length === 1 ? "" : "s"}`);
     }
 
+    // ── Presets ──────────────────────────────────────────────────────────────
+
+    function savePreset() {
+        openSavePresetDialog(JSON.parse(JSON.stringify(state)));
+    }
+
+    // overwrite: the preset replaces the LoRAs and the common-strength flag;
+    // otherwise its LoRAs are appended and the flag is left alone. A preset saved
+    // with common strength ignored its clip strengths, so they are aligned with
+    // the model strengths to keep its LoRAs behaving the same in any node.
+    function applyPreset(preset, overwrite) {
+        const loras = (preset.loras ?? []).map(l => {
+            const m = l.modelStrength ?? 1;
+            return {
+                enabled: l.enabled !== false,
+                name: l.name,
+                modelStrength: m,
+                clipStrength: preset.commonStrength ? m : (l.clipStrength ?? m),
+            };
+        });
+        if (overwrite) {
+            state.commonStrength = !!preset.commonStrength;
+            state.loras = loras;
+        } else {
+            state.loras.push(...loras);
+        }
+        render();
+        commit();
+    }
+
+    function loadPreset() {
+        openLoadPresetDialog(applyPreset);
+    }
+
+    const canSavePreset = () => state.loras.some(l => l.name && l.name !== "none");
+
     function stackMenuItems() {
         return [
             {
@@ -1287,6 +1994,9 @@ function makeLoraWidget(node, inputName, defaultValue) {
             null,
             { label: "Copy stack as text", disabled: !state.loras.length, callback: copyStackAsText },
             { label: "Paste from text", callback: pasteFromText },
+            null,
+            { label: "Save preset…", disabled: !canSavePreset(), callback: savePreset },
+            { label: "Load preset…", callback: loadPreset },
         ];
     }
 
@@ -1523,6 +2233,10 @@ function makeLoraWidget(node, inputName, defaultValue) {
     // expose render() so the UI can be refreshed externally.
     widget.__isLoraStackUI = true;
     widget.cllRender = render;
+    // preset actions, also reached from the node's RMB menu
+    widget.cllSavePreset = savePreset;
+    widget.cllLoadPreset = loadPreset;
+    widget.cllCanSavePreset = canSavePreset;
 
     // Node-level hooks are installed once — rebuildLoraUI() may call
     // makeLoraWidget() again on the same node, and re-wrapping would stack.
@@ -1619,7 +2333,17 @@ const LORA_STACK_NODE_ID = ADDON_PREFIX + "LoraStack"
 // RMB entries for LoraStack nodes, grouped into the addon submenu.
 registerNodeMenu((node) => {
     if (node?.comfyClass !== LORA_STACK_NODE_ID) return [];
+    const ui = node.widgets?.find(w => w.name === "loras_data" && w.__isLoraStackUI);
     return [
+        ui && {
+            content: "Save preset…",
+            disabled: !ui.cllCanSavePreset(),
+            callback: () => ui.cllSavePreset(),
+        },
+        ui && {
+            content: "Load preset…",
+            callback: () => ui.cllLoadPreset(),
+        },
         {
             content: "Rebuild LoraStack UI",
             callback: () => rebuildLoraUI(node, true),
