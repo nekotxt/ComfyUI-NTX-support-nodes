@@ -35,6 +35,8 @@
 // with its kind and position ("Picture_1", "Video_2"...), appending a letter
 // ("Picture_1b") when the name is already taken. Files are uploaded through the core /upload/image
 // route, in the input/ntx_media subfolder, and previewed straight from /view.
+// The "Save" and "Load" buttons keep the whole state of the node as named presets, JSON files of
+// input/ntx_data/media_presets served by py/media_loader.py.
 
 import { app } from "../../../scripts/app.js";
 import { api } from "../../../scripts/api.js";
@@ -82,6 +84,11 @@ const EXTENSIONS = {
 export const TAG_PATTERN = /^[A-Za-z0-9_-]+$/;
 const TAG_MAX_LENGTH = 64;
 
+// what a preset name may hold : it becomes a file name (valid_preset_name in python)
+const PRESET_NAME_MAX_LENGTH = 100;
+const PRESET_NAME_FORBIDDEN = /[<>:"/\\|?*\x00-\x1f]/;
+const PRESET_NAME_RESERVED = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\..*)?$/i;
+
 const NODE_MIN_WIDTH = 520;
 // panel height: the top bar and headers, plus one picture row (the right column
 // holds two shorter rows, a video and an audio, in the same height)
@@ -108,7 +115,7 @@ const CSS = `
 }
 .nml-panel.drop { outline: 1px dashed #6f86b8; outline-offset: -2px; }
 
-.nml-top { display: flex; align-items: center; gap: 8px; padding: 0 2px; }
+.nml-top { display: flex; align-items: center; gap: 4px; padding: 0 2px; }
 .nml-top .nml-hint { flex: 1; min-width: 0; font-size: 10px; color: #6b7484; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .nml-btn {
     border: 1px solid #3a4150;
@@ -122,6 +129,7 @@ const CSS = `
 .nml-btn:hover { background: #2a303b; border-color: #59637a; }
 .nml-btn:disabled { opacity: .4; cursor: default; }
 .nml-btn.danger:hover { background: #7a2e2e; border-color: #a04040; color: #fff; }
+.nml-top .nml-btn { padding: 2px 5px; white-space: nowrap; }   /* all of them fit the minimum node width */
 
 .nml-report-overlay {
     position: fixed;
@@ -174,6 +182,24 @@ const CSS = `
 .nml-tag-input:focus { outline: none; border-color: #7fb8d8; }
 .nml-tag-input.bad { border-color: #a04040; }
 .nml-tag-error { min-height: 14px; font-size: 10px; color: #e08a8a; }
+.nml-tag-error.note { color: #e0a94c; }
+.nml-preset-list { flex: 1; min-height: 0; overflow: auto; display: flex; flex-direction: column; gap: 2px; }
+.nml-preset-row {
+    flex-shrink: 0;
+    padding: 4px 8px;
+    text-align: left;
+    background: transparent;
+    color: #c8cfda;
+    border: 1px solid transparent;
+    border-radius: 4px;
+    font: inherit;
+    font-size: 12px;
+    cursor: pointer;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+}
+.nml-preset-row:hover, .nml-preset-row:focus { outline: none; background: #2a303b; border-color: #59637a; }
 
 .nml-cols {
     flex: 1;
@@ -573,10 +599,10 @@ function showReport(title, sections) {
 }
 
 // ask the user to confirm an action, through the frontend's dialog when it is there
-export async function confirmDialog(title, message) {
+export async function confirmDialog(title, message, type = "delete") {
     const dialog = app.extensionManager?.dialog;
     if (typeof dialog?.confirm === "function") {
-        return (await dialog.confirm({ title, message, type: "delete" })) === true;
+        return (await dialog.confirm({ title, message, type })) === true;
     }
     return window.confirm(title + "\n\n" + message);
 }
@@ -902,6 +928,146 @@ function askTag(title, current, check) {
         validate();
         input.focus();
         input.select();
+    });
+}
+
+// ── Presets ───────────────────────────────────────────────────────────────────
+
+async function presetRequest(path, init) {
+    const resp = await api.fetchApi(`/${API_PREFIX}/media_loader/${path}`, init);
+    const data = await resp.json().catch(() => ({}));
+    return { resp, data };
+}
+
+async function fetchPresetNames() {
+    const { resp, data } = await presetRequest("presets");
+    if (!resp.ok) throw new Error(data.error || `the presets cannot be listed (${resp.status})`);
+    return data.presets ?? [];
+}
+
+async function fetchPreset(name) {
+    const { resp, data } = await presetRequest(`preset?name=${encodeURIComponent(name)}`);
+    if (!resp.ok) throw new Error(data.error || `the preset cannot be read (${resp.status})`);
+    return data;
+}
+
+// the name of a saved preset ; `exists` holds the name of the preset in the way when the server
+// refused to replace it
+async function postPreset(name, mediaState, overwrite) {
+    const { resp, data } = await presetRequest("save_preset", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name, media_state: mediaState, overwrite }),
+    });
+    if (resp.status === 409 && data.exists) return { exists: data.name };
+    if (!resp.ok) throw new Error(data.error || `the preset cannot be saved (${resp.status})`);
+    return { name: data.name };
+}
+
+// why a preset name cannot be used, or "" when it can
+function presetNameProblem(name) {
+    if (name.length > PRESET_NAME_MAX_LENGTH) return `at most ${PRESET_NAME_MAX_LENGTH} characters`;
+    if (PRESET_NAME_FORBIDDEN.test(name)) return 'it becomes a file name : none of < > : " / \\ | ? *';
+    if (name.startsWith(".") || name.endsWith(".")) return "it becomes a file name : no dot at its start or end";
+    if (PRESET_NAME_RESERVED.test(name)) return "it becomes a file name : this one is reserved by Windows";
+    return "";
+}
+
+// ask for the name of a preset and save it : resolves with the name it was saved under, or null
+// when cancelled. A name already taken turns the button into "Overwrite". `names` are the existing
+// presets, `save` is postPreset without its state ; a failed save leaves the dialog open
+function askPresetName(current, names, save) {
+    return new Promise((resolve) => {
+        let settled = false;
+        const finish = (value) => {
+            if (settled) return;
+            settled = true;
+            window.removeEventListener("keydown", onKey, true);
+            overlay.remove();
+            resolve(value);
+        };
+        const onKey = (ev) => { if (ev.key === "Escape") { ev.preventDefault(); ev.stopPropagation(); finish(null); } };
+
+        const taken = new Map(names.map((n) => [n.toLowerCase(), n]));
+        const input = el("input", { class: "nml-tag-input", type: "text", value: current,
+            spellcheck: false, autocomplete: "off", placeholder: "e.g. portrait_set" });
+        const message = el("div", { class: "nml-tag-error" });
+        const saveBtn = el("button", { class: "nml-btn", onclick: () => submit() }, "Save");
+        const validate = () => {
+            const name = input.value.trim();
+            const problem = name ? presetNameProblem(name) : "";
+            const existing = problem ? undefined : taken.get(name.toLowerCase());
+            message.textContent = problem || (existing ? `the preset ${existing} already exists : it will be replaced` : "");
+            message.classList.toggle("note", !problem && !!existing);
+            input.classList.toggle("bad", !!problem);
+            saveBtn.disabled = !name || !!problem;
+            saveBtn.textContent = existing ? "Overwrite" : "Save";
+            return !saveBtn.disabled;
+        };
+        const submit = async () => {
+            if (!validate()) return;
+            const name = input.value.trim();
+            saveBtn.disabled = true;
+            try {
+                const result = await save(name, taken.has(name.toLowerCase()));
+                if (result.exists) {
+                    // created since the dialog opened : the next press replaces it
+                    taken.set(result.exists.toLowerCase(), result.exists);
+                    validate();
+                    return;
+                }
+                finish(result.name);
+            } catch (err) {
+                saveBtn.disabled = false;
+                message.classList.remove("note");
+                message.textContent = err.message;
+            }
+        };
+        input.addEventListener("input", validate);
+        // keep the keys away from the canvas shortcuts
+        input.addEventListener("keydown", (ev) => {
+            ev.stopPropagation();
+            if (ev.key === "Enter") { ev.preventDefault(); void submit(); }
+        });
+
+        const overlay = el("div", {
+            class: "nml-report-overlay",
+            onclick: (ev) => { if (ev.target === overlay) finish(null); },
+        }, el("div", { class: "nml-report", style: { width: "min(360px, 94vw)" } },
+            el("h3", {}, "Save media preset"),
+            el("div", { class: "nml-paste-hint" }, "The slots are saved with their edits, on / off states and tags. The files stay in the input folder."),
+            input, message,
+            el("div", { class: "nml-report-foot" },
+                el("button", { class: "nml-btn", onclick: () => finish(null) }, "Cancel"),
+                saveBtn)));
+
+        window.addEventListener("keydown", onKey, true);
+        document.body.append(overlay);
+        validate();
+        input.focus();
+        input.select();
+    });
+}
+
+// the list of the presets : resolves with the one clicked, or null when cancelled
+function askPreset(names) {
+    return new Promise((resolve) => {
+        const finish = (value) => {
+            window.removeEventListener("keydown", onKey, true);
+            overlay.remove();
+            resolve(value);
+        };
+        const onKey = (ev) => { if (ev.key === "Escape") { ev.preventDefault(); ev.stopPropagation(); finish(null); } };
+        const overlay = el("div", {
+            class: "nml-report-overlay",
+            onclick: (ev) => { if (ev.target === overlay) finish(null); },
+        }, el("div", { class: "nml-report", style: { width: "min(360px, 94vw)" } },
+            el("h3", {}, "Load media preset"),
+            el("div", { class: "nml-preset-list" }, names.map((name) =>
+                el("button", { class: "nml-preset-row", title: `${name}.json`, onclick: () => finish(name) }, name))),
+            el("div", { class: "nml-report-foot" },
+                el("button", { class: "nml-btn", onclick: () => finish(null) }, "Cancel"))));
+        window.addEventListener("keydown", onKey, true);
+        document.body.append(overlay);
     });
 }
 
@@ -1502,6 +1668,63 @@ function makeMediaWidget(node, inputName, initialValue) {
         }
     }
 
+    // ── presets ──
+    // the name offered by the next save : the preset last saved or loaded on this node
+    let presetName = "";
+
+    // an upload landing in a slot after the state was swapped would end up in the new state, and a
+    // save would miss it : no preset command while the slots are changing
+    function slotsChanging() { return busy.size > 0 || importing || loadingMissing; }
+
+    async function savePreset() {
+        let names;
+        try {
+            names = await fetchPresetNames();
+        } catch (err) {
+            toast("error", "Save preset failed", err.message);
+            return;
+        }
+        const saved = await askPresetName(presetName, names, (name, overwrite) => postPreset(name, JSON.stringify(state), overwrite));
+        if (!saved) return;
+        presetName = saved;
+        toast("success", "Preset saved", `${saved}.json, in input/ntx_data/media_presets`);
+    }
+
+    async function loadPreset() {
+        try {
+            const names = await fetchPresetNames();
+            if (!names.length) {
+                toast("info", "No preset", "input/ntx_data/media_presets holds no preset yet : Save creates one");
+                return;
+            }
+            const name = await askPreset(names);
+            if (!name) return;
+            // read first : a broken preset is reported without asking anything, and leaves the node alone
+            const preset = await fetchPreset(name);
+            const count = loadedCount();
+            if (count) {
+                const ok = await confirmDialog("Load media preset",
+                    `Replace the ${count} loaded file${count > 1 ? "s" : ""} of this node with the preset ${preset.name} ? The files stay in the input folder.`, "overwrite");
+                if (!ok) return;
+            }
+            state = parseState(preset.media_state);
+            presetName = preset.name;
+            commit();
+            fitNode();
+            state.videos.forEach((item, index) => { if (item) void checkVideoSize(index); });
+            // a preset only references its files : they may be gone since it was saved
+            const slots = filledSlots();
+            const present = await Promise.all(slots.map((slot) => fileExists(slot.item)));
+            const missing = slots.filter((_, i) => !present[i]);
+            if (missing.length) {
+                toast("warn", `Preset ${preset.name} : ${missing.length} missing file${missing.length > 1 ? "s" : ""}`,
+                    `${missing.map((s) => s.item.name).join(", ")} : use Load missing to upload them from a folder of this machine.`, 8000);
+            }
+        } catch (err) {
+            toast("error", "Load preset failed", err.message);
+        }
+    }
+
     async function clearAll() {
         const count = loadedCount();
         if (!count) return;
@@ -1697,6 +1920,12 @@ function makeMediaWidget(node, inputName, initialValue) {
             el("button", { class: "nml-btn", disabled: importing,
                 title: "Load the content of an exported folder (its media.json and files) into this node, replacing what is loaded",
                 onclick: (ev) => { ev.stopPropagation(); importAll(); } }, importing ? "importing\u2026" : "Import"),
+            el("button", { class: "nml-btn", disabled: !count || slotsChanging(),
+                title: "Save the slots of this node, with their edits, on / off states and tags, as a named preset in input/ntx_data/media_presets (the files themselves stay in the input folder)",
+                onclick: (ev) => { ev.stopPropagation(); savePreset(); } }, "Save"),
+            el("button", { class: "nml-btn", disabled: slotsChanging(),
+                title: "Replace the whole content of this node with a preset of input/ntx_data/media_presets",
+                onclick: (ev) => { ev.stopPropagation(); loadPreset(); } }, "Load"),
             el("button", { class: "nml-btn danger", disabled: !count, title: "Empty every slot",
                 onclick: (ev) => { ev.stopPropagation(); clearAll(); } }, "Clear"));
     }

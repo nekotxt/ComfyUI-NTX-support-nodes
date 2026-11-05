@@ -2226,6 +2226,19 @@ The raw `media_state` widget is replaced by the slot panel. Its top bar holds:
   restored (an entry without `enabled`, from an older export, loads switched on). Files that are not
   in the folder, empty, of the wrong kind, or failing to upload are skipped and listed in the
   result toast.
+- **Save** — saves the whole state of the node as a named **preset**, a JSON file of
+  `input/ntx_data/media_presets/` on the server: the rows and the slots, with their edits, on / off
+  states and tags, in the format of `media_state`. A dialog asks for the name, which becomes the
+  file name, so the characters `< > : " / \ | ? *` and a dot at its start or end are refused as they
+  are typed. The dialog offers the name last saved or loaded on the node; a name already taken
+  (regardless of case) turns its button into **Overwrite**. Unlike **Export**, a preset holds no copy
+  of the files, only their references in `input/ntx_media/`. Disabled while nothing is loaded.
+- **Load** — lists the presets of `input/ntx_data/media_presets/`; clicking one **replaces the whole
+  content of the node** with it, row count included, and resizes the node to fit (when the node
+  holds files, a confirmation comes first; Escape, Cancel or a click outside closes the list without
+  changes). A file of the preset that is no longer on the server is reported in a toast and its slot
+  is loaded anyway: **Load missing** can then restore it. A preset that cannot be read leaves the
+  node untouched. **Save** and **Load** are disabled while files are being uploaded.
 - **Clear** — empties every slot, after confirmation.
 
 **Loading files**
@@ -2240,8 +2253,8 @@ The raw `media_state` widget is replaced by the slot panel. Its top bar holds:
 - Dropping on, or clicking, a **filled** slot replaces its content.
 - Accepted extensions: pictures `png jpg jpeg webp bmp gif tif tiff`, videos
   `mp4 mov mkv webm avi m4v mpg mpeg`, audios `wav mp3 flac ogg m4a aac opus`.
-- **Large video warning** — whenever a video lands in a slot (dropped, picked, imported or
-  re-uploaded by **Load missing**) and whenever its edits are saved in the video editor, the node
+- **Large video warning** — whenever a video lands in a slot (dropped, picked, imported, loaded from
+  a preset or re-uploaded by **Load missing**) and whenever its edits are saved in the video editor, the node
   estimates the memory its frames take once decoded by a **MediaSplitter** or a **MediaParser**:
   kept span × frame rate × frame size after the crop and the max size, in 32-bit floats (the
   estimate reads the video's metadata only, nothing is decoded). Above **65 % of the media cache**

@@ -20,7 +20,7 @@ import zipfile
 from datetime import datetime
 from pathlib import Path
 
-from ..config_variables import ADDON_PREFIX, ADDON_CATEGORY, API_PREFIX, USE_MEDIA_LOADER_CACHE, MEDIA_CACHE_MAX_BYTES
+from ..config_variables import ADDON_PREFIX, ADDON_CATEGORY, API_PREFIX, USE_MEDIA_LOADER_CACHE, MEDIA_CACHE_MAX_BYTES, SETTINGS_SOLVER
 from .logging import logger
 from .utils import MEDIA_REFS_TYPE, DICT_TYPE, clone_data
 
@@ -1165,6 +1165,97 @@ async def export_zip_route(request):
         return response
     finally:
         archive.close()
+
+# ===== PRESETS ================================================================================================================================
+
+# the "Save" and "Load" commands of the Media Loader : a preset is a JSON file of
+# input/ntx_data/media_presets holding the whole media_state of the node (its rows and its slots,
+# with their edits, on / off state and tags). It references the files of input/ntx_media and does
+# not hold a copy of them : on another machine the "Load missing" command brings them back.
+MEDIA_PRESETS_DIR = SETTINGS_SOLVER.solve_path("media_presets", force_user=True)
+PRESET_NAME_MAX_LENGTH = 100
+PRESET_NAME_FORBIDDEN = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
+PRESET_NAME_RESERVED = re.compile(r"^(con|prn|aux|nul|com[1-9]|lpt[1-9])(\..*)?$", re.IGNORECASE)
+
+# the name of a preset, cleaned up, when it can be the name of a file of the presets directory
+# on every platform ; None otherwise. It is what keeps a request inside that directory
+def valid_preset_name(name) -> str | None:
+    if not isinstance(name, str):
+        return None
+    name = name.strip()
+    if not name or len(name) > PRESET_NAME_MAX_LENGTH or PRESET_NAME_FORBIDDEN.search(name):
+        return None
+    if name.startswith(".") or name.endswith(".") or PRESET_NAME_RESERVED.match(name):
+        return None
+    return name
+
+def preset_files() -> list[Path]:
+    if not MEDIA_PRESETS_DIR.is_dir():
+        return []
+    files = [p for p in MEDIA_PRESETS_DIR.iterdir() if p.suffix.lower() == ".json" and p.is_file() and valid_preset_name(p.stem) == p.stem]
+    return sorted(files, key=lambda p: p.stem.lower())
+
+# the file of a preset : names are case-insensitive whatever the file system, "Set" and "set" are
+# the same preset on a Linux server as well
+def find_preset_file(name: str) -> Path | None:
+    return next((p for p in preset_files() if p.stem.lower() == name.lower()), None)
+
+def normalized_media_state(media_state: str) -> dict:
+    slots = parse_media_state(media_state)
+    return {"rows": max(len(slots["videos"]), MIN_ROWS), **slots}
+
+def write_preset(path: Path, media_state: str):
+    # through a temporary file : a failed write must not leave a truncated preset behind
+    MEDIA_PRESETS_DIR.mkdir(parents=True, exist_ok=True)
+    temporary = path.with_name(path.name + ".tmp")
+    try:
+        temporary.write_text(json.dumps(normalized_media_state(media_state), indent=4, ensure_ascii=False), encoding="utf-8")
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+@PromptServer.instance.routes.get(f"/{API_PREFIX}/media_loader/presets")
+async def media_presets_route(request):
+    return web.json_response({"presets": [p.stem for p in preset_files()]})
+
+@PromptServer.instance.routes.get(f"/{API_PREFIX}/media_loader/preset")
+async def media_preset_route(request):
+    name = valid_preset_name(request.query.get("name"))
+    if not name:
+        return web.json_response({"error": "invalid preset name"}, status=400)
+    path = find_preset_file(name)
+    if not path:
+        return web.json_response({"error": f"preset {name} not found"}, status=404)
+    try:
+        text = path.read_text(encoding="utf-8")
+        if not isinstance(json.loads(text), dict):
+            raise ValueError("it does not hold a JSON object")
+    except Exception as e:
+        logger.warning(f"MediaLoader : preset {path.name} cannot be read : {e}")
+        return web.json_response({"error": f"{path.name} cannot be read : {e}"}, status=400)
+    return web.json_response({"name": path.stem, "media_state": normalized_media_state(text)})
+
+# saves a preset ; a name already taken is answered with a 409 unless overwrite is set
+@PromptServer.instance.routes.post(f"/{API_PREFIX}/media_loader/save_preset")
+async def save_media_preset_route(request):
+    media_state, error = await read_media_state(request)
+    if error:
+        return error
+    data = await request.json()
+    name = valid_preset_name(data.get("name"))
+    if not name:
+        return web.json_response({"error": "invalid preset name"}, status=400)
+    existing = find_preset_file(name)
+    if existing and not data.get("overwrite"):
+        return web.json_response({"error": f"preset {existing.stem} already exists", "exists": True, "name": existing.stem}, status=409)
+    path = existing or MEDIA_PRESETS_DIR / f"{name}.json"
+    try:
+        write_preset(path, media_state)
+    except Exception as e:
+        logger.warning(f"MediaLoader : preset {path.name} cannot be saved : {e}")
+        return web.json_response({"error": f"could not save : {e}"}, status=500)
+    logger.info(f"MediaLoader : preset {path.stem} saved in {path}")
+    return web.json_response({"name": path.stem})
 
 @PromptServer.instance.routes.post(f"/{API_PREFIX}/media_loader/extract_audio")
 async def extract_audio_route(request):
