@@ -30,14 +30,16 @@ if not COMFY_EXTRAS_DIR_str in sys.path:
 MODEL_TYPES = ["vae", "checkpoints", "loras"]
 MODELS_DIR = Path.cwd() / "models"
 
+import folder_paths  # needs the ComfyUI root on sys.path, added above
+
 
 # user configuration files
 
 class SettingsSolver():
     """Resolve the settings files and directories of the node pack.
 
-    Every setting is looked up in the user directory first (input/ntx_data of the
-    ComfyUI installation) and falls back to the ntx_data directory shipped with the
+    Every setting is looked up in the user directory first (user/default/NTX-support-nodes
+    of the ComfyUI installation) and falls back to the ntx_data directory shipped with the
     node pack. The choice is made per file / directory, so a user directory holding
     a single overridden file still gets every other setting from the node pack.
 
@@ -63,8 +65,16 @@ class SettingsSolver():
         # nothing to read anywhere : point at the user directory, where new files go
         return user_path
 
-SETTINGS_SOLVER = SettingsSolver(Path.cwd() / "input" / "ntx_data", Path(__file__).parent / "ntx_data")
+SETTINGS_SOLVER = SettingsSolver(Path(folder_paths.get_user_directory()) / "default" / ADDON_NAME, Path(__file__).parent / "ntx_data")
 print(f"[INFO] [{ADDON_NAME}] Load settings from {SETTINGS_SOLVER.user_dir}, with fallback on {SETTINGS_SOLVER.addon_dir}")
+
+# settings left in the previous location are no longer read : nothing fails, the node pack
+# just falls back on its shipped defaults, so make the missing files visible
+LEGACY_USER_DIR = Path(folder_paths.get_input_directory()) / "ntx_data"
+if LEGACY_USER_DIR.is_dir():
+    not_migrated = sorted(p.name for p in LEGACY_USER_DIR.iterdir() if not (SETTINGS_SOLVER.user_dir / p.name).exists())
+    if not_migrated:
+        print(f"[WARN] [{ADDON_NAME}] Settings not migrated, these items of {LEGACY_USER_DIR} are ignored until moved to {SETTINGS_SOLVER.user_dir} : {', '.join(not_migrated)}")
 
 CONFIGURATION = {}
 configuration_file = SETTINGS_SOLVER.solve_path("config.yaml")
@@ -75,7 +85,7 @@ if configuration_file.is_file():
     except Exception as e:
         print(f"[WARN] [{ADDON_NAME}] Error loading configuration file {configuration_file} : {e}")
 else:
-    logger.warning(f"[WARN] [{ADDON_NAME}] Configuration file not found {configuration_file}")
+    print(f"[WARN] [{ADDON_NAME}] Configuration file not found {configuration_file}")
 
 INCLUDE_MODELS_FROM_CATALOGUE = CONFIGURATION.get("include_models_from_catalogue", False)
 MAX_CACHED_LORAS = CONFIGURATION.get("cache", {}).get("max_loras", 0)

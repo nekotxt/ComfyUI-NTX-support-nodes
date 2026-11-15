@@ -6,7 +6,7 @@ The right-click menu entries added by the addon carry the same prefix; it is omi
 throughout this document.
 
 Configuration and data files (prompt library, custom pipe templates, `config.yaml`) are read
-from `input/ntx_data/` inside the ComfyUI folder (falling back to the `ntx_data/` folder
+from `user/default/NTX-support-nodes/` inside the ComfyUI folder (falling back to the `ntx_data/` folder
 bundled with the addon).
 
 Recurring data type:
@@ -37,7 +37,7 @@ The command is available from three places:
   menu was opened.
 
 Templates are read from a subfolder of the ComfyUI user **workflows** folder, named by the
-`templates_subdir` entry of `input/ntx_data/config.yaml`:
+`templates_subdir` entry of `user/default/NTX-support-nodes/config.yaml`:
 
 ```yaml
 templates_subdir: my_templates
@@ -86,7 +86,7 @@ selection** and selects the preset's templates in the order the preset lists the
 the order they are inserted and chained. The selection can then still be adjusted by hand
 (clicking any entry afterwards resets the combobox to *— none —*).
 
-Presets are stored in `input/ntx_data/workflow_template_presets.yaml`: one entry per preset,
+Presets are stored in `user/default/NTX-support-nodes/workflow_template_presets.yaml`: one entry per preset,
 the key being the name shown in the combobox and the list holding the template paths relative to
 the templates folder. The `.json` extension is optional, so the file stays readable:
 
@@ -259,7 +259,7 @@ dialog for the corresponding side. In the dialog:
   the propagated renames. Propagation is skipped if the new name is already taken on that side.
 - **Copy from inputs/outputs** replaces the list with the entries of the other side.
 - **Load template…** opens a picker with predefined property sets loaded from
-  `input/ntx_data/custom_pipe_presets.yaml`; the chosen template's properties are appended,
+  `user/default/NTX-support-nodes/custom_pipe_presets.yaml`; the chosen template's properties are appended,
   skipping names already present. Ticking **Replace current entries** in the picker clears the
   list before the template is applied instead of appending to it (nothing is committed until
   the editor dialog is confirmed with **OK**).
@@ -270,7 +270,7 @@ dialog for the corresponding side. In the dialog:
   both sides with different types, a warning toast is shown.
 - **Enter** (while editing a name) confirms, **Escape** cancels.
 
-Templates are stored in `input/ntx_data/custom_pipe_presets.yaml`: one entry per template, the
+Templates are stored in `user/default/NTX-support-nodes/custom_pipe_presets.yaml`: one entry per template, the
 key being the name shown in the picker and its mapping holding the properties in order, as
 `name: type` pairs. A missing (empty) type, or the quoted `'*'` wildcard, means *any type*:
 
@@ -362,7 +362,7 @@ The `loras_data` widget is replaced by a custom LoRA list UI:
 
 A preset is a named set of LoRAs (with their on/off state and strengths) plus the *Common
 strength* flag and an optional note. Presets are stored in
-`input/ntx_data/lora_Stack_presets.yaml` and are reached from the node's right-click menu or
+`user/default/NTX-support-nodes/lora_Stack_presets.yaml` and are reached from the node's right-click menu or
 the widget's own stack-level menu:
 
 - **Save preset…** — step 1 asks for the preset name and an optional (multi-line) note. A name
@@ -403,6 +403,81 @@ Right-click menu options on the node:
   case where the node deserialises with the raw-JSON fallback widget).
 - **Reload Lora List from disk** — re-scans the loras folder on the backend and rebuilds
   the widget so the fresh list is available immediately.
+
+The **LoraStackAdvanced** variant described below adds model/clip inputs and per-LoRA trigger
+words.
+
+---
+
+## LoraStackAdvanced
+
+![LoraStackAdvanced node](images/LoraStackAdvanced.png)
+
+Same as **LoraStack**, but it can also apply the stack to a model and a clip, and it keeps a
+set of trigger words for each LoRA. Its interface is a separate copy of the LoraStack one, so
+the two nodes can evolve independently; presets are shared between them (see below).
+
+Differences from LoraStack:
+
+- two additional optional inputs, `model` (MODEL) and `clip` (CLIP). When at least one of them
+  is connected, the final stack (upstream stack plus this node's LoRAs) is applied to it
+  exactly as **ApplyLoraStack** would — same skip rules (zero strengths, duplicates, missing
+  files), same LoRA cache and cloud download options — and the result goes out on the new
+  `model` and `clip` outputs. An input left unconnected comes out as nothing;
+- the `lora_stack` output is the full stack, as in LoraStack, not the filtered list of the
+  LoRAs actually applied;
+- each row ends with a **T** button for its trigger words, and a new `triggers` STRING output
+  collects them (see below). Trigger words are **not** part of the LORA_STACK;
+- the row's entries in `loras_data` may carry two more keys: `triggers` (the custom text) and
+  `selectedTriggers` (the list of selected suggested words).
+
+### Outputs
+
+| Output | Type | Description |
+|---|---|---|
+| `lora_stack` | LORA_STACK | Same as LoraStack. |
+| `model` | MODEL | The input `model` with the stack applied, or nothing when `model` is not connected. |
+| `clip` | CLIP | The input `clip` with the stack applied, or nothing when `clip` is not connected. |
+| `triggers` | STRING | The trigger words of this node's active LoRAs, in stack order, joined with `, `. For each LoRA the selected suggested words come first, then its custom text. Disabled rows, rows set to `none` and LoRAs with both strengths at 0 are left out; a trailing comma on a word is dropped, and a text repeated across rows or groups appears once. LoRAs coming from the upstream `lora_stack` contribute nothing. |
+
+### Trigger words
+
+The **T** button at the end of each row opens the **Trigger words** dialog for that LoRA. The
+button turns amber once the row has trigger words, and its tooltip lists them.
+
+The dialog first shows the words suggested by the LoRA's own files, as clickable chips grouped
+by source; a group appears only when its source exists and holds words:
+
+| Group | Source | Key |
+|---|---|---|
+| **ntxdata** | `<lora>.ntxdata` next to the LoRA (YAML) | `model.trained_words` |
+| **metadata.json** | `<lora>.metadata.json` next to the LoRA (JSON) | `civitai.trainedWords` |
+| **civitai.info** | `<lora>.civitai.info` next to the LoRA (JSON) | `trainedWords` |
+| **file** | the LoRA `.safetensors` file itself | its training tags, most used first; only the first 50 are shown |
+
+For example `loras/ANIMA/chars/chara.safetensors` is paired with
+`loras/ANIMA/chars/chara.ntxdata`, `chara.metadata.json` and `chara.civitai.info`.
+A `.ntxdata` file indented with tabs (which YAML does not allow) is still read.
+
+- Clicking a chip selects it (highlighted) or deselects it. A word shown in more than one group
+  is selected in all of them at once.
+- Below the groups, the **Custom** text field takes any other trigger words.
+- **Clear** empties the custom text and the selection; **OK** (or Enter) saves, **Cancel** (or
+  Escape) discards, Shift+Enter adds a new line in the text field.
+- Choosing a different LoRA in the row clears its trigger words; picking the same LoRA again
+  keeps them.
+- A selected word that is no longer offered by the LoRA's files is dropped the next time the
+  dialog is confirmed.
+
+The suggested words are read once per LoRA and then cached on the backend: after editing or
+adding these files, use **Reload Lora List from disk** (right-click menu) to have them re-read.
+
+Presets saved from LoraStackAdvanced also store each LoRA's trigger words and selection, and
+restore them on load. They are kept in the same file as the LoraStack presets; a LoraStack node
+loading such a preset ignores the trigger words.
+
+The right-click menu entries are the same as LoraStack's, with **Rebuild LoraStackAdvanced UI**
+in place of **Rebuild LoraStack UI**.
 
 ---
 
@@ -571,7 +646,7 @@ Right-click menu options on the node:
 ![LoadPrompt node](images/LoadPrompt.png)
 
 Picks a prompt from a nested, file-based prompt library and outputs its text (plus an optional
-preview image). The library lives in `input/ntx_data/prompts/` and is merged from two sources:
+preview image). The library lives in `user/default/NTX-support-nodes/prompts/` and is merged from two sources:
 
 - every `*.yaml` / `*.yml` file in the top level of that folder: dictionary keys become nested
   category paths and list items become the selectable leaves. A leaf is either a plain string
@@ -1325,11 +1400,11 @@ Right-click menu options on the node:
 
 - **Append models** — opens a picker listing the models of a **catalogue file**, and appends the
   chosen ones to the `models_list` textbox. The catalogue is
-  `input/ntx_data/downloads/_full_list.txt` and uses exactly the format above, so a block picked there
+  `user/default/NTX-support-nodes/downloads/_full_list.txt` and uses exactly the format above, so a block picked there
   is copied to the node as-is. The same dialog can also append a whole **preset list** at once
   (see *Download list combobox* below).
 - **Save current list as preset** — writes the current content of `models_list` to
-  `input/ntx_data/downloads/` as a preset, under a name asked for in a dialog (see *Saving a
+  `user/default/NTX-support-nodes/downloads/` as a preset, under a name asked for in a dialog (see *Saving a
   preset* below).
 
 The picker organises the catalogue by model subpath, split on `/` and `\`, into a **tree** of
@@ -1362,7 +1437,7 @@ reports how many models were appended and how many were left out as already list
 #### Download list combobox
 
 Beside the catalogue, the picker offers the ready-made lists stored in
-`input/ntx_data/downloads/` as `.dwlst` files. Each file is a plain list in the format described
+`user/default/NTX-support-nodes/downloads/` as `.dwlst` files. Each file is a plain list in the format described
 above, and each one becomes an entry of the **Download list** combobox, named after the file
 without its extension and followed by the number of models it holds — `anima.dwlst` is shown as
 `anima (5)`. The combobox starts on `— none —`, and reads `— no list found —` and stays disabled
@@ -1381,7 +1456,7 @@ The `downloads` folder is scanned **every time the dialog is opened**, so a list
 #### Saving a preset
 
 **Save current list as preset** turns the current `models_list` into a new `.dwlst` file in
-`input/ntx_data/downloads/`, ready to be picked again from the combobox. A warning toast is
+`user/default/NTX-support-nodes/downloads/`, ready to be picked again from the combobox. A warning toast is
 shown instead when the textbox is empty.
 
 The dialog asks for the preset name — its title recalls how many models are about to be saved —
@@ -2227,13 +2302,13 @@ The raw `media_state` widget is replaced by the slot panel. Its top bar holds:
   in the folder, empty, of the wrong kind, or failing to upload are skipped and listed in the
   result toast.
 - **Save** — saves the whole state of the node as a named **preset**, a JSON file of
-  `input/ntx_data/media_presets/` on the server: the rows and the slots, with their edits, on / off
+  `user/default/NTX-support-nodes/media_presets/` on the server: the rows and the slots, with their edits, on / off
   states and tags, in the format of `media_state`. A dialog asks for the name, which becomes the
   file name, so the characters `< > : " / \ | ? *` and a dot at its start or end are refused as they
   are typed. The dialog offers the name last saved or loaded on the node; a name already taken
   (regardless of case) turns its button into **Overwrite**. Unlike **Export**, a preset holds no copy
   of the files, only their references in `input/ntx_media/`. Disabled while nothing is loaded.
-- **Load** — lists the presets of `input/ntx_data/media_presets/`; clicking one **replaces the whole
+- **Load** — lists the presets of `user/default/NTX-support-nodes/media_presets/`; clicking one **replaces the whole
   content of the node** with it, row count included, and resizes the node to fit (when the node
   holds files, a confirmation comes first; Escape, Cancel or a click outside closes the list without
   changes). A file of the preset that is no longer on the server is reported in a toast and its slot
@@ -2405,7 +2480,7 @@ count): several splitters fed by the same loader, or the same splitter run again
 file once, and the log marks the outputs served from it with `(cached)`. The cache is bounded by
 a byte budget — least recently used items are dropped first, and an item larger than the whole
 budget is delivered but not kept, with a warning. Both are set in the `cache` section of
-`input/ntx_data/config.yaml`: `use_for_media_loader` (`true` by default) switches the cache
+`user/default/NTX-support-nodes/config.yaml`: `use_for_media_loader` (`true` by default) switches the cache
 off altogether when `false`, and `max_gb_for_media_loader` (`4` by default) is the budget in
 gigabytes. Each run logs the cache's item count and size.
 

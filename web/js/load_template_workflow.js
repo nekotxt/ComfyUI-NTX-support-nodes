@@ -9,7 +9,7 @@ import { registerCanvasMenu } from "./menu.js";
 // ── Configuration ─────────────────────────────────────────────────────────────
 // The subdirectory (inside the ComfyUI user "workflows" folder) scanned for
 // template workflows is configured with the "templates_subdir" entry of
-// input/ntx_data/config.yaml and served by py/load_template_workflow.py — see
+// user/default/NTX-support-nodes/config.yaml and served by py/load_template_workflow.py — see
 // fetchTemplatesSubdir. Leaving that entry unset scans the whole "workflows"
 // folder.
 
@@ -364,7 +364,7 @@ async function fetchTemplateList(force = false) {
 
 // ── Presets ───────────────────────────────────────────────────────────────────
 // Named sets of templates, maintained by the user in
-// input/ntx_data/workflow_template_presets.yaml and served by
+// user/default/NTX-support-nodes/workflow_template_presets.yaml and served by
 // py/load_template_workflow.py as [{ name, templates: [relPath, …] }, …].
 // Picking one replaces the tree selection with the preset's templates.
 

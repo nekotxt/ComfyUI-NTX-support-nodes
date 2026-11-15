@@ -530,7 +530,7 @@ def get_nodes_list() -> list[type[io.ComfyNode]]:
 # ===== JAVASCRIPT API =====================================================================================================================
 
 # Pre-defined property sets the frontend editor can load. Stored in
-# input/ntx_data/custom_pipe_presets.yaml: every top-level key is a template
+# user/default/NTX-support-nodes/custom_pipe_presets.yaml: every top-level key is a template
 # name and its mapping holds the properties in order, e.g.
 #
 #   Image:

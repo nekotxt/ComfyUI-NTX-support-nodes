@@ -36,7 +36,7 @@
 // ("Picture_1b") when the name is already taken. Files are uploaded through the core /upload/image
 // route, in the input/ntx_media subfolder, and previewed straight from /view.
 // The "Save" and "Load" buttons keep the whole state of the node as named presets, JSON files of
-// input/ntx_data/media_presets served by py/media_loader.py.
+// user/default/NTX-support-nodes/media_presets served by py/media_loader.py.
 
 import { app } from "../../../scripts/app.js";
 import { api } from "../../../scripts/api.js";
@@ -1687,14 +1687,14 @@ function makeMediaWidget(node, inputName, initialValue) {
         const saved = await askPresetName(presetName, names, (name, overwrite) => postPreset(name, JSON.stringify(state), overwrite));
         if (!saved) return;
         presetName = saved;
-        toast("success", "Preset saved", `${saved}.json, in input/ntx_data/media_presets`);
+        toast("success", "Preset saved", `${saved}.json, in user/default/NTX-support-nodes/media_presets`);
     }
 
     async function loadPreset() {
         try {
             const names = await fetchPresetNames();
             if (!names.length) {
-                toast("info", "No preset", "input/ntx_data/media_presets holds no preset yet : Save creates one");
+                toast("info", "No preset", "user/default/NTX-support-nodes/media_presets holds no preset yet : Save creates one");
                 return;
             }
             const name = await askPreset(names);
@@ -1921,10 +1921,10 @@ function makeMediaWidget(node, inputName, initialValue) {
                 title: "Load the content of an exported folder (its media.json and files) into this node, replacing what is loaded",
                 onclick: (ev) => { ev.stopPropagation(); importAll(); } }, importing ? "importing\u2026" : "Import"),
             el("button", { class: "nml-btn", disabled: !count || slotsChanging(),
-                title: "Save the slots of this node, with their edits, on / off states and tags, as a named preset in input/ntx_data/media_presets (the files themselves stay in the input folder)",
+                title: "Save the slots of this node, with their edits, on / off states and tags, as a named preset in user/default/NTX-support-nodes/media_presets (the files themselves stay in the input folder)",
                 onclick: (ev) => { ev.stopPropagation(); savePreset(); } }, "Save"),
             el("button", { class: "nml-btn", disabled: slotsChanging(),
-                title: "Replace the whole content of this node with a preset of input/ntx_data/media_presets",
+                title: "Replace the whole content of this node with a preset of user/default/NTX-support-nodes/media_presets",
                 onclick: (ev) => { ev.stopPropagation(); loadPreset(); } }, "Load"),
             el("button", { class: "nml-btn danger", disabled: !count, title: "Empty every slot",
                 onclick: (ev) => { ev.stopPropagation(); clearAll(); } }, "Clear"));

@@ -1169,7 +1169,7 @@ async def export_zip_route(request):
 # ===== PRESETS ================================================================================================================================
 
 # the "Save" and "Load" commands of the Media Loader : a preset is a JSON file of
-# input/ntx_data/media_presets holding the whole media_state of the node (its rows and its slots,
+# user/default/NTX-support-nodes/media_presets holding the whole media_state of the node (its rows and its slots,
 # with their edits, on / off state and tags). It references the files of input/ntx_media and does
 # not hold a copy of them : on another machine the "Load missing" command brings them back.
 MEDIA_PRESETS_DIR = SETTINGS_SOLVER.solve_path("media_presets", force_user=True)

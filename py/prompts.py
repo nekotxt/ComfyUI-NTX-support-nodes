@@ -226,7 +226,7 @@ class LoadPrompt(LoadPromptBase):
         return io.Schema(
             node_id=f"{ADDON_PREFIX}LoadPrompt",
             display_name=f"{ADDON_PREFIX} Load Prompt",
-            description="Pick a prompt from the nested prompt library (input/ntx_data/prompts: *.yaml files and *.txt files in subfolders); the text can be edited before use.",
+            description="Pick a prompt from the nested prompt library (user/default/NTX-support-nodes/prompts: *.yaml files and *.txt files in subfolders); the text can be edited before use.",
             category=f"{ADDON_CATEGORY}/prompts",
             inputs=[
                 cls.id_input(),
@@ -251,7 +251,7 @@ class LoadPromptAdvanced(LoadPromptBase):
         return io.Schema(
             node_id=f"{ADDON_PREFIX}LoadPromptAdvanced",
             display_name=f"{ADDON_PREFIX} Load Prompt Advanced",
-            description="Pick a prompt from the nested prompt library (input/ntx_data/prompts); the text can be edited before use. Adds three free-form string parameters passed straight through to the outputs (auto-filled from the entry's extra keys by the frontend), plus a params dictionary with all the extra key:value pairs of the selected entry.",
+            description="Pick a prompt from the nested prompt library (user/default/NTX-support-nodes/prompts); the text can be edited before use. Adds three free-form string parameters passed straight through to the outputs (auto-filled from the entry's extra keys by the frontend), plus a params dictionary with all the extra key:value pairs of the selected entry.",
             category=f"{ADDON_CATEGORY}/prompts",
             inputs=[
                 cls.id_input(),
@@ -286,7 +286,7 @@ class LoadPromptChar(LoadPromptBase):
         return io.Schema(
             node_id=f"{ADDON_PREFIX}LoadPromptChar",
             display_name=f"{ADDON_PREFIX} Load Prompt Char",
-            description="Pick a character prompt from the nested prompt library (input/ntx_data/prompts); the text can be edited before use and is returned as 'char', together with the 'save_name' string.",
+            description="Pick a character prompt from the nested prompt library (user/default/NTX-support-nodes/prompts); the text can be edited before use and is returned as 'char', together with the 'save_name' string.",
             category=f"{ADDON_CATEGORY}/prompts",
             inputs=[
                 cls.id_input(),

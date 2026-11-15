@@ -16,6 +16,7 @@ from ruamel.yaml.scalarstring import LiteralScalarString
 
 from ..config_variables import ADDON_NAME, ADDON_PREFIX, ADDON_CATEGORY, API_PREFIX, MODELS_DIR, MAX_CACHED_LORAS, DOWNLOAD_MISSING_LORAS, CLOUD_STORAGE_ID, SETTINGS_SOLVER
 from .logging import logger
+from .loras_metadata import get_lora_trigger_words
 from .utils import clone_data, download_file_from_cloud, load_list_loras, find_model_file, notify_user, LORA_STACK_TYPE
 
 # ===== LoRA utilities =================================================================================================================
@@ -93,7 +94,7 @@ def format_lora_as_string(lora_name, strength_model, strength_clip, compact_form
 # ===== LoRA STACK PRESETS =================================================================================================================
 
 # Named sets of LoRAs the LoraStack node can save and load (RMB menu), stored in
-# input/ntx_data/lora_Stack_presets.yaml. Every top-level key is a preset name;
+# user/default/NTX-support-nodes/lora_Stack_presets.yaml. Every top-level key is a preset name;
 # the entries use the same keys as the node's loras_data state, e.g.
 #
 #   Portrait set:
@@ -173,12 +174,22 @@ def _clean_lora_entry(entry):
     if not name or name == "none":
         return None
     model_str = _to_float(entry.get("modelStrength", 1.0))
-    return {
+    clean = {
         "name": name,
         "enabled": bool(entry.get("enabled", True)),
         "modelStrength": model_str,
         "clipStrength": _to_float(entry.get("clipStrength", model_str), model_str),
     }
+    # trigger words, set by LoraStackAdvanced only (LoraStack ignores them)
+    triggers = str(entry.get("triggers") or "").strip()
+    if triggers:
+        clean["triggers"] = triggers
+    selected = entry.get("selectedTriggers")
+    if isinstance(selected, list):
+        selected = [s for s in (str(s).strip() for s in selected if s is not None) if s]
+        if selected:
+            clean["selectedTriggers"] = selected
+    return clean
 
 def load_lora_stack_presets():
     """The presets as an ordered list of
@@ -334,33 +345,243 @@ class LoraStack(io.ComfyNode):
 
     @classmethod
     def execute(cls, loras_data, lora_stack=None):
-        try:
-            data = json.loads(loras_data)
-            if isinstance(data, list):
-                # backward-compat: old format was a bare array
-                loras, common_strength = data, False
-            elif isinstance(data, dict):
-                loras = data.get("loras", [])
-                common_strength = bool(data.get("commonStrength", False))
-            else:
-                loras, common_strength = [], False
-        except (json.JSONDecodeError, TypeError):
+        return io.NodeOutput(build_lora_stack(loras_data, lora_stack))
+
+def _active_lora_entries(loras_data):
+    """The enabled, named entries of a LoraStack loras_data JSON string, as
+    (entry, name, model_strength, clip_strength) tuples."""
+    try:
+        data = json.loads(loras_data)
+        if isinstance(data, list):
+            # backward-compat: old format was a bare array
+            loras, common_strength = data, False
+        elif isinstance(data, dict):
+            loras = data.get("loras", [])
+            common_strength = bool(data.get("commonStrength", False))
+        else:
             loras, common_strength = [], False
+    except (json.JSONDecodeError, TypeError):
+        loras, common_strength = [], False
 
-        stack = [] if lora_stack is None else clone_data(lora_stack)
-        for entry in loras:
-            if not isinstance(entry, dict):
-                continue
-            if not entry.get("enabled", True):
-                continue
-            name = entry.get("name", "")
-            if not name or name == "none":
-                continue
-            model_str = float(entry.get("modelStrength", 1.0))
-            clip_str  = model_str if common_strength else float(entry.get("clipStrength", 1.0))
-            stack.append((name, model_str, clip_str))
+    active = []
+    for entry in loras:
+        if not isinstance(entry, dict):
+            continue
+        if not entry.get("enabled", True):
+            continue
+        name = entry.get("name", "")
+        if not name or name == "none":
+            continue
+        model_str = float(entry.get("modelStrength", 1.0))
+        clip_str  = model_str if common_strength else float(entry.get("clipStrength", 1.0))
+        active.append((entry, name, model_str, clip_str))
+    return active
 
-        return io.NodeOutput(stack)
+def build_lora_stack(loras_data, lora_stack=None):
+    """The LORA_STACK built from a LoraStack loras_data JSON string, appended to
+    a copy of the incoming lora_stack (if any). Shared by LoraStack and LoraStackAdvanced."""
+    stack = [] if lora_stack is None else clone_data(lora_stack)
+    for (_, name, model_str, clip_str) in _active_lora_entries(loras_data):
+        stack.append((name, model_str, clip_str))
+    return stack
+
+def _clean_trigger_text(text):
+    return str(text or "").strip().strip(",").strip()
+
+def collect_lora_triggers(loras_data):
+    """The trigger words of the active LoRAs of a LoraStackAdvanced loras_data
+    string, in stack order, joined with ", ". For each LoRA the trained words
+    selected from its .ntxdata sidecar (selectedTriggers) come first, then its
+    custom text (triggers). LoRAs with both strengths at 0 are left out
+    (ApplyLoraStack skips them), and a repeated text is kept once."""
+    triggers = []
+    for (entry, _, model_str, clip_str) in _active_lora_entries(loras_data):
+        if model_str == 0 and clip_str == 0:
+            continue
+        selected = entry.get("selectedTriggers")
+        parts = list(selected) if isinstance(selected, list) else []
+        parts.append(entry.get("triggers"))
+        for part in parts:
+            text = _clean_trigger_text(part)
+            if text and text not in triggers:
+                triggers.append(text)
+    return ", ".join(triggers)
+
+# ===== LoRA SIDECARS (.ntxdata, .metadata.json) ===========================================================================================
+
+# A LoRA can have sidecar files next to it with the same name, whose trained
+# words LoraStackAdvanced offers as selectable trigger words, one group per file:
+#   - "ntxdata"       : chara.ntxdata       (YAML), key model.trained_words
+#   - "metadata.json" : chara.metadata.json (JSON), key civitai.trainedWords
+#   - "civitai.info"  : chara.civitai.info  (JSON), key trainedWords
+
+def _clean_word_list(words):
+    if isinstance(words, str):
+        words = [words]
+    if not isinstance(words, list):
+        return []
+    return [w for w in (str(w).strip() for w in words if w is not None) if w]
+
+def _read_sidecar_text(sidecar):
+    try:
+        return sidecar.read_text(encoding="utf-8")
+    except Exception as e:
+        logger.warning(f"LoraStackAdvanced : could not read {sidecar} : {e}")
+        return None
+
+def _read_ntxdata_words(sidecar):
+    """model.trained_words of a .ntxdata file, or None when it cannot be read."""
+    text = _read_sidecar_text(sidecar)
+    if text is None:
+        return None
+
+    # hand-edited sidecars may indent with tabs, which YAML forbids: retry with them expanded
+    data = None
+    for attempt in (text, text.expandtabs(4)):
+        try:
+            data = YAML(typ="safe").load(attempt)
+            break
+        except Exception as e:
+            error = e
+    else:
+        logger.warning(f"LoraStackAdvanced : could not parse {sidecar} : {error}")
+        return None
+
+    model = data.get("model") if isinstance(data, dict) else None
+    return _clean_word_list(model.get("trained_words") if isinstance(model, dict) else None)
+
+def _read_civitai_words(sidecar):
+    """civitai.trainedWords of a .metadata.json file, or None when it cannot be read."""
+    text = _read_sidecar_text(sidecar)
+    if text is None:
+        return None
+    try:
+        data = json.loads(text)
+    except Exception as e:
+        logger.warning(f"LoraStackAdvanced : could not parse {sidecar} : {e}")
+        return None
+
+    civitai = data.get("civitai") if isinstance(data, dict) else None
+    if not isinstance(civitai, dict):
+        return []
+    return _clean_word_list(civitai.get("trainedWords"))
+
+def _read_civitai_info_words(sidecar):
+    """trainedWords of a .civitai.info file, or None when it cannot be read."""
+    text = _read_sidecar_text(sidecar)
+    if text is None:
+        return None
+    try:
+        data = json.loads(text)
+    except Exception as e:
+        logger.warning(f"LoraStackAdvanced : could not parse {sidecar} : {e}")
+        return None
+
+    return _clean_word_list(data.get("trainedWords") if isinstance(data, dict) else None)
+
+# The "file" group: the training tags in the LoRA's own .safetensors header, read
+# by get_lora_trigger_words() of py/loras_metadata.py. Its words are ordered from
+# most to least used in the training captions, and a LoRA can carry hundreds of
+# tags: only the first LORA_FILE_TRIGGER_LIMIT are shown.
+LORA_FILE_TRIGGER_LIMIT = 50
+
+def _read_file_words(lora_path):
+    """The trigger words in the LoRA file's own metadata ([] when it has none)."""
+    return _clean_word_list(get_lora_trigger_words(str(lora_path), limit=LORA_FILE_TRIGGER_LIMIT))
+
+# (group name, sidecar extension, reader); the extension "" reads the LoRA file itself
+LORA_SIDECARS = (
+    ("ntxdata"      , ".ntxdata"      , _read_ntxdata_words),
+    ("metadata.json", ".metadata.json", _read_civitai_words),
+    ("civitai.info" , ".civitai.info" , _read_civitai_info_words),
+    ("file"         , ""              , _read_file_words),
+)
+
+# Results of read_lora_trigger_groups, keyed by LoRA name (case and path separator
+# insensitive). Not refreshed when a sidecar changes on disk: it is emptied by
+# clear_lora_trigger_groups_cache(), which the "Reload Lora List from disk" route calls.
+LORA_TRIGGER_GROUPS_CACHE = {}
+
+def _lora_cache_key(lora_name):
+    return lora_name.replace("\\", "/").lower()
+
+def clear_lora_trigger_groups_cache():
+    LORA_TRIGGER_GROUPS_CACHE.clear()
+
+def read_lora_trigger_groups(lora_name):
+    """The trained words of the LoRA's sidecar files (and of the LoRA file itself),
+    as (found, groups) where groups is
+    [{"source": "ntxdata" | "metadata.json" | "civitai.info" | "file", "words": [...]}, ...]
+    in the order of LORA_SIDECARS, holding only the sources that have words. found
+    is False when the LoRA is missing or none of its sources could be read.
+
+    The result is cached per LoRA name (see LORA_TRIGGER_GROUPS_CACHE); callers
+    must not modify it."""
+    lora_name = str(lora_name or "").strip()
+    if not lora_name or lora_name == "none":
+        return (False, [])
+
+    key = _lora_cache_key(lora_name)
+    cached = LORA_TRIGGER_GROUPS_CACHE.get(key)
+    if cached is None:
+        cached = _read_lora_trigger_groups_uncached(lora_name)
+        LORA_TRIGGER_GROUPS_CACHE[key] = cached
+    return cached
+
+def _read_lora_trigger_groups_uncached(lora_name):
+    (_, lora_path) = find_model_file("loras", lora_name)
+    if not lora_path:
+        return (False, [])
+    lora_path = Path(lora_path)
+
+    found = False
+    groups = []
+    for (source, extension, reader) in LORA_SIDECARS:
+        sidecar = lora_path.with_name(lora_path.stem + extension) if extension else lora_path
+        if not sidecar.is_file():
+            continue
+        words = reader(sidecar)
+        if words is None:
+            continue
+        found = True
+        if words:
+            groups.append({"source": source, "words": words})
+    return (found, groups)
+
+class LoraStackAdvanced(io.ComfyNode):
+    @classmethod
+    def define_schema(cls):
+        return io.Schema(
+            node_id=f"{ADDON_PREFIX}LoraStackAdvanced",
+            display_name=f"{ADDON_PREFIX} Lora Stack Advanced",
+            description="Like Lora Stack, plus optional model and clip inputs: the final lora stack is applied to whichever of them is connected.",
+            category=f"{ADDON_CATEGORY}/loras",
+            inputs=[
+                io.String.Input("loras_data", default="[]"),
+                LORA_STACK_TYPE.Input("lora_stack", optional=True),
+                io.Model.Input("model", optional=True),
+                io.Clip.Input("clip", optional=True),
+            ],
+            outputs=[
+                LORA_STACK_TYPE.Output("lora_stack"),
+                io.Model.Output("model"),
+                io.Clip.Output("clip"),
+                io.String.Output("triggers"),
+            ],
+        )
+
+    @classmethod
+    def execute(cls, loras_data, lora_stack=None, model=None, clip=None):
+        stack = build_lora_stack(loras_data, lora_stack)
+        triggers = collect_lora_triggers(loras_data)
+
+        if model is not None or clip is not None:
+            # ApplyLoraStack returns (applied_stack, model, clip); load_lora_for_models
+            # leaves a None model or clip as None, so either may be missing
+            applied = ApplyLoraStack.execute(stack, model, clip)
+            (_, model, clip) = applied.args
+
+        return io.NodeOutput(stack, model, clip, triggers)
 
 class MergeLoraStacks(io.ComfyNode):
     @classmethod
@@ -590,6 +811,7 @@ class ConvertLoraStringToStack(io.ComfyNode):
 def get_nodes_list() -> list[type[io.ComfyNode]]:
     return [
         LoraStack,
+        LoraStackAdvanced,
         MergeLoraStacks,
         ApplyLoraStack,
         ConvertLoraStackToString,
@@ -612,7 +834,16 @@ async def get_loras_list(request):
 async def reload_loras_list(request):
     # drop folder_paths' cached scan so the list is rebuilt from disk
     folder_paths.filename_list_cache.pop("loras", None)
+    # sidecars may have been added or edited too: re-read trigger words on next request
+    clear_lora_trigger_groups_cache()
     return web.json_response(load_list_loras())
+
+# Support route for the LoraStackAdvanced trigger words dialog
+
+@PromptServer.instance.routes.get(f"/{API_PREFIX}/get_lora_trained_words")
+async def get_lora_trained_words(request):
+    (found, groups) = read_lora_trigger_groups(request.query.get("name", ""))
+    return web.json_response({"found": found, "groups": groups})
 
 # Support routes for LoraStack presets
 

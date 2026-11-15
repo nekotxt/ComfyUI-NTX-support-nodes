@@ -772,7 +772,7 @@ function toast(severity, summary, detail) {
 }
 
 // ── LoRA stack presets ────────────────────────────────────────────────────────
-// Named sets of LoRAs kept in input/ntx_data/lora_Stack_presets.yaml and served
+// Named sets of LoRAs kept in user/default/NTX-support-nodes/lora_Stack_presets.yaml and served
 // by py/loras.py. A preset is {name, note, commonStrength, loras: [...]}, the
 // loras using the same keys as the node state. Names are case-insensitive on the
 // server, so every name check here compares lowercased names too.

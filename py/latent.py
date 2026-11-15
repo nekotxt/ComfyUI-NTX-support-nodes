@@ -51,7 +51,7 @@ class CreateImageLatent(io.ComfyNode):
             node_id=f"{ADDON_PREFIX}CreateImageLatent",
             display_name=f"{ADDON_PREFIX} Create Image Latent",
             description="""Build the latents from the specified image size. If an image is provided, its size will be used.
-                    To customize the list of image sizes, create a file /input/ntx_data/image_sizes.txt
+                    To customize the list of image sizes, create a file /user/default/NTX-support-nodes/image_sizes.txt
                     and write the sizes, one for each row, int the form WIDTHxHEIGHT""",
             category=f"{ADDON_CATEGORY}/deprecated/utils",
             inputs=[
