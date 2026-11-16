@@ -1,4 +1,4 @@
-# VER 1.3
+# VER 1.4
 
 """
 Example of ntxdata file:
@@ -6,6 +6,7 @@ Example of ntxdata file:
 id: ILL/chars/mychar.safetensors
 model_type: loras
 model:
+  title: mychar
   base_model_type: ILL
   category: chars
   clip_strength: 1.0
@@ -13,7 +14,9 @@ model:
   positive: the positive prompt,
   negative: ''
   save_name: mysave
-  title: mychar
+  trained_words:
+    - aaa
+    - bbb, ccc
 prompts:
   variant1: some action,
   variant2: standing still,
@@ -48,7 +51,7 @@ NTX_FILE_EXTENSION = ".ntxdata"
 YAML_START_TAG = "CONFIG-DATA::"
 YAML_END_TAG = "NOTES::"
 ORDER_MAIN_KEYS = ["id", "model_type", "model", "prompts", "download", "hash", "notes"]
-ORDER_MODEL_KEYS = ["title", "base_model_type", "clip_skip", "vae", "category", "positive", "negative", "sampler_name", "scheduler", "steps", "cfg", "lora_strength", "clip_strength", "save_name", "notes"]
+ORDER_MODEL_KEYS = ["title", "base_model_type", "clip_skip", "vae", "category", "positive", "negative", "sampler_name", "scheduler", "steps", "cfg", "lora_strength", "clip_strength", "save_name", "trained_words", "notes"]
 
 def _replace_nulls(data: dict):
     for k,v in data.items():
@@ -85,6 +88,7 @@ class NtxDataFile:
 
     @property
     def id(self):
+        # because id is an important property, it is given its own get/set
         return self.data.get("id", "")
     @id.setter
     def id(self, value):
@@ -92,12 +96,16 @@ class NtxDataFile:
 
     @property
     def model_type(self):
+        # because model_type is an important property, it is given its own get/set
         return self.data.get("model_type", "")
     @model_type.setter
     def model_type(self, value):
         self.data["model_type"] = value
     
     def check_if_matching_files_modified(self):
+        # check if any of the sidecar files (files with same path but different extension)
+        # have been modified after the last change to the ntxdata file.
+        # This function can be used to decide if the ntxdata file needs to be regenerated
         if self.path is None:
             return False
 
@@ -109,6 +117,7 @@ class NtxDataFile:
         return False
 
     def sort_data_keys(self):
+        # sort the keys of the data dictionary, to provide a more standardized structure in the saved file
         global ORDER_MAIN_KEYS
         global ORDER_MODEL_KEYS
 
@@ -118,6 +127,11 @@ class NtxDataFile:
         self.data = ordered_data
 
     def load(self, path:Path = None):
+        # load the data from a text file:
+        # - any part before YAML_START_TAG (if present) is considered a text note, not yaml
+        # - any part before YAML_END_TAG (if present) is considered a text note, not yaml
+        # - if there is no YAML_START_TAG and no YAML_END_TAG, but the yaml parsing fails, consider the whole content as a text note
+
         global YAML_START_TAG
         global YAML_END_TAG
 
