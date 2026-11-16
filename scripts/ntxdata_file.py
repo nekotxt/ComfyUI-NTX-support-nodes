@@ -1,4 +1,4 @@
-# VER 1.4
+# VER 1.5
 
 """
 Example of ntxdata file:
@@ -35,6 +35,7 @@ notes: extra notes
 """
 
 import os
+import glob
 import json
 
 from pathlib import Path
@@ -53,11 +54,18 @@ YAML_END_TAG = "NOTES::"
 ORDER_MAIN_KEYS = ["id", "model_type", "model", "prompts", "download", "hash", "notes"]
 ORDER_MODEL_KEYS = ["title", "base_model_type", "clip_skip", "vae", "category", "positive", "negative", "sampler_name", "scheduler", "steps", "cfg", "lora_strength", "clip_strength", "save_name", "trained_words", "notes"]
 
-def _replace_nulls(data: dict):
-    for k,v in data.items():
-        if v == None:
+def _replace_nulls(data):
+    # replace every None with "", in dicts and lists at any depth (e.g. the dicts of the download list)
+    if isinstance(data, (dict, CommentedMap)):
+        items = data.items()
+    elif isinstance(data, list):
+        items = enumerate(data)
+    else:
+        return
+    for k,v in list(items):
+        if v is None:
             data[k] = ""
-        elif isinstance(v, (dict, CommentedMap)):
+        else:
             _replace_nulls(v)
 
 # utility for cleaning path names
@@ -109,7 +117,8 @@ class NtxDataFile:
         if self.path is None:
             return False
 
-        matching_files = list(self.path.parent.glob(self.path.stem + ".*"))
+        # escape the stem: a name like "char [v2]" would otherwise be read as a glob pattern
+        matching_files = list(self.path.parent.glob(glob.escape(self.path.stem) + ".*"))
         for f in matching_files:
             if f.is_file():
                 if f.stat().st_mtime > self.path.stat().st_mtime:
@@ -176,12 +185,14 @@ class NtxDataFile:
                     raise Exception(f"Failed to parse YAML in {path}: {e}")
         if data is None: # invalid yaml parsing
             data = {}
-        elif type(data) is str: # the yaml is just a string, then convert it to a note
+        elif not isinstance(data, (dict, CommentedMap)):
+            # the yaml is just a string (or a list, a number...): without a notes section,
+            # convert it to a note, otherwise the file makes no sense
             if notes_part == "":
                 notes_part = yaml_part
                 data = {}
             else:
-                raise Exception(f"Failed to parse YAML in {path}: {e}")
+                raise Exception(f"Failed to parse YAML in {path}: the YAML part is a {type(data).__name__}, not a mapping")
         if notes_part:
             data["notes"] = notes_part
 
@@ -339,8 +350,11 @@ def create_ntxdata_file(path:Path) -> NtxDataFile:
         sha_path = path.with_suffix(".sha256")
         if sha_path.exists():
             with open(sha_path, "r", encoding="utf-8") as f:
-                first_line = f.readline()
-                hash_data["sha256"] = first_line
+                # first word of the first line: drops the newline, and the file name that
+                # "sha256sum"-style files put after the hash
+                first_line = f.readline().split()
+                if first_line:
+                    hash_data["sha256"] = first_line[0]
         # - from civitai data if present
         if civitai_data != None:
             if "files" in civitai_data:
@@ -390,7 +404,8 @@ def create_ntxdata_file(path:Path) -> NtxDataFile:
                 sourcefile_data = yaml.load(sourcefile_content)
             except Exception as e:
                 raise RuntimeError(f"Failed to parse YAML in {sourcefile_path}: {e}") from e
-            if "source" in sourcefile_data:
+            # an empty file parses to None: nothing to take from it
+            if isinstance(sourcefile_data, dict) and "source" in sourcefile_data:
                 temp_source_data = sourcefile_data.pop("source")
                 if not (isinstance(temp_source_data, dict)):
                     raise RuntimeError(f"DataFile - The 'source' section is not a dict : {sourcefile_path}")

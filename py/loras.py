@@ -17,6 +17,7 @@ from ruamel.yaml.scalarstring import LiteralScalarString
 from ..config_variables import ADDON_NAME, ADDON_PREFIX, ADDON_CATEGORY, API_PREFIX, MODELS_DIR, MAX_CACHED_LORAS, DOWNLOAD_MISSING_LORAS, CLOUD_STORAGE_ID, SETTINGS_SOLVER
 from .logging import logger
 from .loras_metadata import get_lora_trigger_words
+from ..scripts.ntxdata_file import NtxDataFile
 from .utils import clone_data, download_file_from_cloud, load_list_loras, find_model_file, notify_user, LORA_STACK_TYPE
 
 # ===== LoRA utilities =================================================================================================================
@@ -430,23 +431,17 @@ def _read_sidecar_text(sidecar):
         return None
 
 def _read_ntxdata_words(sidecar):
-    """model.trained_words of a .ntxdata file, or None when it cannot be read."""
-    text = _read_sidecar_text(sidecar)
-    if text is None:
+    """model.trained_words of a .ntxdata file, or None when it cannot be read.
+    NtxDataFile.load splits off the free-text notes after the NOTES:: marker and
+    expands the tabs of hand-edited files before parsing the YAML part."""
+    ntx_data = NtxDataFile()
+    try:
+        ntx_data.load(Path(sidecar))
+    except Exception as e:
+        logger.warning(f"LoraStackAdvanced : could not read {sidecar} : {e}")
         return None
 
-    # hand-edited sidecars may indent with tabs, which YAML forbids: retry with them expanded
-    data = None
-    for attempt in (text, text.expandtabs(4)):
-        try:
-            data = YAML(typ="safe").load(attempt)
-            break
-        except Exception as e:
-            error = e
-    else:
-        logger.warning(f"LoraStackAdvanced : could not parse {sidecar} : {error}")
-        return None
-
+    data = ntx_data.data
     model = data.get("model") if isinstance(data, dict) else None
     return _clean_word_list(model.get("trained_words") if isinstance(model, dict) else None)
 
