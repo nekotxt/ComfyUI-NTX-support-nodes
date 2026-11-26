@@ -1,0 +1,261 @@
+"""Chat with any remote LLM that speaks the OpenAI v1 API (/v1/chat/completions).
+
+Works with OpenAI itself and with every server exposing the same API: LM Studio, llama.cpp's
+llama-server, vLLM, Ollama (/v1), OpenRouter, Groq, Together, DeepInfra, ...
+
+The API key widget is saved inside the workflow (and in the metadata of every image saved by it),
+so it accepts the *name* of a key instead of the key itself. The name is looked up first in the
+`tokens:` section of the node pack's config.yaml, then in the environment variables; only when
+neither knows it is the text sent as the key itself.
+"""
+
+import base64
+import io as pyio
+import json
+import os
+import re
+import urllib.error
+import urllib.parse
+import urllib.request
+
+import numpy as np
+from PIL import Image
+from aiohttp import web
+from comfy_api.latest import io
+from server import PromptServer
+
+from ..config_variables import ADDON_PREFIX, ADDON_CATEGORY, API_PREFIX, API_TOKENS
+from .logging import logger
+
+# ===== HELPERS ============================================================================================================================
+
+DEFAULT_BASE_URL = "http://127.0.0.1:1234/v1"
+THINK_RE = re.compile(r"<think>(.*?)</think>", re.DOTALL | re.IGNORECASE)
+
+def resolve_api_key(api_key: str) -> str:
+    """Turn the widget value into the key to send: config.yaml token name, env var name, or the key itself."""
+    name = (api_key or "").strip()
+    if name == "":
+        return ""
+    token = (API_TOKENS or {}).get(name)
+    if token:
+        return str(token).strip()
+    env = os.environ.get(name)
+    if env:
+        return env.strip()
+    return name
+
+def normalize_base_url(base_url: str) -> str:
+    """Accept a bare host, a .../v1 root or a full .../chat/completions URL, and return the API root."""
+    url = (base_url or "").strip().rstrip("/")
+    if url == "":
+        url = DEFAULT_BASE_URL
+    if "://" not in url:
+        url = "http://" + url
+    for suffix in ("/chat/completions", "/completions", "/models"):
+        if url.lower().endswith(suffix):
+            url = url[: -len(suffix)].rstrip("/")
+            break
+    # a bare host gets the standard /v1 root; any other path (/api/v1, /openai/v1, ...) is kept as given
+    if urllib.parse.urlsplit(url).path in ("", "/"):
+        url += "/v1"
+    return url
+
+def http_json(method: str, url: str, api_key: str, body: dict | None, timeout: float) -> dict:
+    headers = {"Accept": "application/json"}
+    data = None
+    if body is not None:
+        headers["Content-Type"] = "application/json"
+        data = json.dumps(body).encode("utf-8")
+    if api_key:
+        headers["Authorization"] = f"Bearer {api_key}"
+    request = urllib.request.Request(url, data=data, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            return json.loads(response.read().decode("utf-8"))
+    except urllib.error.HTTPError as e:
+        detail = e.read().decode("utf-8", errors="replace")[:1000]
+        raise RuntimeError(f"HTTP {e.code} from {url}: {detail}") from None
+    except urllib.error.URLError as e:
+        raise RuntimeError(f"Cannot reach {url}: {e.reason}") from None
+
+def list_models(base_url: str, api_key: str, timeout: float = 15) -> list[str]:
+    result = http_json("GET", normalize_base_url(base_url) + "/models", resolve_api_key(api_key), None, timeout)
+    models = result.get("data", result.get("models", [])) if isinstance(result, dict) else result
+    names = []
+    for model in models or []:
+        name = (model.get("id") or model.get("name")) if isinstance(model, dict) else model
+        if name:
+            names.append(str(name))
+    return sorted(set(names), key=str.lower)
+
+def split_images(image_inputs: dict) -> list:
+    """Flatten the connected image slots, in slot order, into a list of single [H, W, C] images."""
+    images = []
+    for name in sorted(image_inputs, key=lambda n: int(n.removeprefix("image") or 0)):
+        batch = image_inputs[name]
+        if batch is not None:
+            images.extend(batch[i] for i in range(batch.shape[0]))
+    return images
+
+def image_to_data_url(image, max_size: int, image_format: str) -> str:
+    """One [H, W, C] image tensor to a base64 data URL, the long side capped to max_size (0 = original size)."""
+    array = (image[..., :3].clamp(0, 1).cpu().numpy() * 255).round().astype(np.uint8)
+    pil = Image.fromarray(array)
+    if max_size > 0 and max(pil.size) > max_size:
+        scale = max_size / max(pil.size)
+        pil = pil.resize((max(1, round(pil.width * scale)), max(1, round(pil.height * scale))), Image.LANCZOS)
+    buffer = pyio.BytesIO()
+    if image_format == "jpeg":
+        pil.save(buffer, format="JPEG", quality=92)
+        mime = "image/jpeg"
+    else:
+        pil.save(buffer, format="PNG")
+        mime = "image/png"
+    return f"data:{mime};base64,{base64.b64encode(buffer.getvalue()).decode('ascii')}"
+
+def content_to_text(content) -> str:
+    """message.content is a string for most servers, a list of typed parts for some."""
+    if content is None:
+        return ""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "".join(part.get("text", "") if isinstance(part, dict) else str(part) for part in content)
+    return str(content)
+
+# ===== NODES ==============================================================================================================================
+
+class OpenAIChat(io.ComfyNode):
+    @classmethod
+    def define_schema(cls):
+        return io.Schema(
+            node_id=f"{ADDON_PREFIX}OpenAIChat",
+            display_name=f"{ADDON_PREFIX} OpenAI Compatible Chat",
+            description="Send a prompt (and optional images) to any server exposing the OpenAI v1 chat completions API.",
+            category=f"{ADDON_CATEGORY}/llm",
+            inputs=[
+                io.String.Input("base_url", default=DEFAULT_BASE_URL,
+                    tooltip="API root, e.g. https://api.openai.com/v1, http://192.168.1.10:1234/v1, https://openrouter.ai/api/v1. "
+                            "A bare host gets /v1 appended; a full .../chat/completions URL is accepted too."),
+                io.String.Input("api_key", default="",
+                    tooltip="Name of a key in the 'tokens:' section of config.yaml, or of an environment variable. "
+                            "A raw key works too, but it is saved inside the workflow and image metadata. Empty = no key."),
+                io.String.Input("model", default="",
+                    tooltip="Model id as the server names it. Use the 'List models' button to pick one."),
+                io.String.Input("system_prompt", multiline=True, default="You are a helpful assistant."),
+                io.String.Input("prompt", multiline=True, default=""),
+                io.Float.Input("temperature", default=0.7, min=-1.0, max=2.0, step=0.05,
+                    tooltip="Negative = not sent (server default). Some reasoning models reject it."),
+                io.Int.Input("max_tokens", default=1024, min=0, max=1_000_000,
+                    tooltip="0 = not sent (server default)."),
+                io.Int.Input("seed", default=0, min=0, max=0x7FFFFFFF, control_after_generate=True,
+                    tooltip="0 = not sent. Any other value is sent to the server and also forces a new request when it changes."),
+                io.Boolean.Input("split_thinking", default=True,
+                    tooltip="Move <think>...</think> blocks out of the text into the 'reasoning' output."),
+                io.Int.Input("max_image_size", default=1536, min=0, max=8192, step=64, advanced=True,
+                    tooltip="Long side images are scaled down to before sending. 0 = original size."),
+                io.Combo.Input("image_format", options=["png", "jpeg"], default="jpeg", advanced=True),
+                io.Int.Input("timeout", default=300, min=5, max=3600, advanced=True,
+                    tooltip="Seconds to wait for the answer."),
+                io.String.Input("extra_body", multiline=True, default="", advanced=True,
+                    tooltip="JSON object merged into the request body, e.g. {\"top_p\": 0.9} or "
+                            "{\"max_completion_tokens\": 2000, \"max_tokens\": null}. A null value removes the key."),
+                io.Autogrow.Input("images", template=io.Autogrow.TemplatePrefix(
+                    io.Image.Input("image", optional=True,
+                        tooltip="An image or a batch of images; every image is sent on its own, at its own size. Needs a vision model."),
+                    prefix="image", min=1, max=16,
+                )),
+            ],
+            outputs=[
+                io.String.Output("text"),
+                io.String.Output("reasoning"),
+                io.String.Output("raw_response"),
+            ],
+        )
+
+    @classmethod
+    def execute(cls, base_url, api_key, model, system_prompt, prompt, temperature, max_tokens, seed,
+                split_thinking, max_image_size, image_format, timeout, extra_body,
+                images: io.Autogrow.Type = None) -> io.NodeOutput:
+        url = normalize_base_url(base_url) + "/chat/completions"
+        key = resolve_api_key(api_key)
+        image_list = split_images(images or {})
+
+        messages = []
+        if system_prompt.strip():
+            messages.append({"role": "system", "content": system_prompt})
+        if image_list:
+            content = [{"type": "image_url", "image_url": {"url": image_to_data_url(img, max_image_size, image_format)}}
+                       for img in image_list]
+            content.append({"type": "text", "text": prompt})
+            messages.append({"role": "user", "content": content})
+        else:
+            messages.append({"role": "user", "content": prompt})
+
+        body = {"messages": messages, "stream": False}
+        if model.strip():
+            body["model"] = model.strip()
+        if temperature >= 0:
+            body["temperature"] = temperature
+        if max_tokens > 0:
+            body["max_tokens"] = max_tokens
+        if seed > 0:
+            body["seed"] = seed
+        if extra_body.strip():
+            try:
+                extra = json.loads(extra_body)
+            except json.JSONDecodeError as e:
+                raise ValueError(f"extra_body is not valid JSON: {e}") from None
+            if not isinstance(extra, dict):
+                raise ValueError("extra_body must be a JSON object")
+            for k, v in extra.items():
+                if v is None:
+                    body.pop(k, None)
+                else:
+                    body[k] = v
+
+        sizes = [tuple(img.shape[:2]) for img in image_list]
+        logger.info(f"OpenAIChat: {url} model={body.get('model', '<server default>')} images={sizes} key={'yes' if key else 'no'}")
+        result = http_json("POST", url, key, body, timeout)
+
+        choices = result.get("choices") or []
+        if not choices:
+            raise RuntimeError(f"No choices in the response: {json.dumps(result)[:1000]}")
+        message = choices[0].get("message") or {}
+        text = content_to_text(message.get("content"))
+        reasoning = content_to_text(message.get("reasoning_content") or message.get("reasoning"))
+
+        if split_thinking:
+            thoughts = THINK_RE.findall(text)
+            if thoughts:
+                text = THINK_RE.sub("", text)
+                reasoning = "\n\n".join([t for t in [reasoning, *[t.strip() for t in thoughts]] if t])
+            elif "</think>" in text:  # opening tag consumed by the chat template
+                thought, _, text = text.partition("</think>")
+                reasoning = "\n\n".join([t for t in [reasoning, thought.strip()] if t])
+            text = text.strip()
+
+        if choices[0].get("finish_reason") == "length":
+            logger.warning("OpenAIChat: the answer was cut by max_tokens")
+
+        return io.NodeOutput(text, reasoning, json.dumps(result, indent=2, ensure_ascii=False))
+
+# ===== API ROUTES =========================================================================================================================
+
+@PromptServer.instance.routes.post(f"/{API_PREFIX}/llm_list_models")
+async def llm_list_models(request):
+    data = await request.json()
+    try:
+        import asyncio
+        models = await asyncio.to_thread(list_models, data.get("base_url", ""), data.get("api_key", ""))
+        return web.json_response({"models": models})
+    except Exception as e:
+        return web.json_response({"error": str(e)}, status=502)
+
+# ===== INITIALIZATION =====================================================================================================================
+
+def get_nodes_list() -> list[type[io.ComfyNode]]:
+    return [
+        OpenAIChat,
+    ]
