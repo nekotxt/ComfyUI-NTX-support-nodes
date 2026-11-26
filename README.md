@@ -3235,3 +3235,112 @@ The node is an output node: it saves even when nothing is connected to `latent_p
 With `latent_dir` = `h3_context`, `subdir` = `pass1` and a pipe holding `project` = `city_run` and
 `clip_index` = `2`, the latent is saved as `output/h3_context/city_run/pass1/clip_00002.safetensors`;
 generating clip 3 next, LoadH3MotionContextLatent with the same settings loads that file.
+
+---
+
+## OpenAIChat
+
+![OpenAIChat node](images/OpenAIChat.png)
+
+Sends a prompt, and optionally images, to any server that exposes the OpenAI v1 chat completions
+API: OpenAI itself, LM Studio, llama.cpp's llama-server, vLLM, Ollama (through its `/v1` endpoint),
+OpenRouter, Groq, Together, Venice and similar. The request goes to `<base_url>/chat/completions`
+with streaming off; the node waits for the whole answer and returns it as text.
+
+`base_url` is the API root. A bare host (`http://192.168.1.10:1234`) gets `/v1` appended, a full
+endpoint URL ending in `/chat/completions` (or `/completions`, `/models`) is cut back to its root,
+and any other path (`/api/v1`, `/openai/v1`, …) is kept as written, since providers place the API
+under different roots. An address without a scheme is taken as `http://`; an empty field means
+`http://127.0.0.1:1234/v1` (LM Studio's default).
+
+`api_key` is saved inside the workflow and in the metadata of every image the workflow saves, so it
+is meant to hold the **name** of a key rather than the key itself. The name is resolved in this
+order:
+
+1. the entry of that name in the `tokens:` section of `config.yaml` (`api_key` = `venice_ai` reads
+   `tokens.venice_ai`);
+2. an environment variable of that name;
+3. when neither exists, the text itself is sent as the key.
+
+When the field is empty no `Authorization` header is sent, which is what local servers expect.
+`config.yaml` is read when ComfyUI starts, so a token added later needs a restart.
+
+When images are connected, the message sent is a list of parts: every image first, in slot order
+(each frame of a batch on its own), then the prompt text. Each image keeps its own size and aspect
+ratio; it is only scaled down when its long side exceeds `max_image_size`. Images need a model with
+vision support; a text-only model usually answers with an error.
+
+Optional request fields are sent only when set, so that the server's own defaults apply otherwise:
+`temperature` when it is `0` or more, `max_tokens` when it is above `0`, `seed` when it is above
+`0`, `model` when not empty (some local servers answer with whichever model is loaded). Anything
+else the server understands goes into `extra_body`.
+
+Reasoning models return their thinking either in a separate field (`reasoning_content` or
+`reasoning`), which always goes to the `reasoning` output, or inline as `<think>…</think>` blocks.
+With `split_thinking` on, the inline blocks are moved from `text` to `reasoning` as well — including
+the case where the chat template already consumed the opening `<think>` and only the closing tag is
+left in the answer.
+
+An HTTP error, an unreachable server or an answer without choices stops the workflow with the
+server's message. An answer cut short by `max_tokens` is returned as it is, with a warning in the
+console.
+
+### Inputs
+
+| Input | Type | Description |
+|---|---|---|
+| `image0`, `image1`, … | IMAGE (optional) | A growing list of image slots (up to 16): a new empty slot appears when the last one is connected. Each slot takes an image or a batch, of any size. Empty slots are skipped. |
+| `base_url` | STRING | The API root. Default `http://127.0.0.1:1234/v1`. |
+| `api_key` | STRING | Name of a `config.yaml` token or of an environment variable, else the key itself. Empty = no key. |
+| `model` | STRING | Model id as the server names it. Empty = not sent. |
+| `system_prompt` | STRING (multiline) | The system message. Default `You are a helpful assistant.`; when empty, no system message is sent. |
+| `prompt` | STRING (multiline) | The user message. |
+| `temperature` | FLOAT | `-1.0` to `2.0`, step `0.05`, default `0.70`. Negative = not sent (some reasoning models reject it). |
+| `max_tokens` | INT | Maximum length of the answer, `0` to `1000000`, default `1024`. `0` = not sent. |
+| `seed` | INT | `0` to `2147483647`, default `0`, with *control after generate*. `0` = not sent. Any other value is passed to the server, and changing it makes ComfyUI repeat the request instead of reusing the cached answer. |
+| `split_thinking` | BOOLEAN | Move `<think>…</think>` blocks from `text` to `reasoning`. Default `true`. |
+| `max_image_size` | INT | Long side, in pixels, beyond which images are scaled down before sending. `0` to `8192`, step `64`, default `1536`. `0` = original size. |
+| `image_format` | COMBO | Encoding of the images sent: `jpeg` (quality 92, default) or `png`. |
+| `timeout` | INT | Seconds to wait for the answer, `5` to `3600`, default `300`. |
+| `extra_body` | STRING (multiline) | A JSON object merged into the request, overriding the fields above. A `null` value removes a field. Empty = nothing added. |
+
+### Outputs
+
+| Output | Type | Description |
+|---|---|---|
+| `text` | STRING | The answer, trimmed; without the thinking blocks when `split_thinking` is on. |
+| `reasoning` | STRING | The model's thinking, when it returns any; empty otherwise. |
+| `raw_response` | STRING | The whole JSON answer of the server, indented — useful for usage counts and debugging. |
+
+### Frontend
+
+- **List models** button — asks the server at `base_url` (with the key resolved from `api_key`) for
+  its `/models` list and shows the model ids in a menu; picking one fills the `model` widget. When
+  the server cannot be reached or rejects the key, a notification shows its error message.
+
+### Example
+
+`extra_body` values for common cases:
+
+```json
+{"top_p": 0.9, "presence_penalty": 0.5}
+```
+
+```json
+{"max_completion_tokens": 4000, "max_tokens": null, "temperature": null}
+```
+
+The first adds sampling options; the second fits newer OpenAI models, which reject `max_tokens` and
+`temperature`: it sends `max_completion_tokens` instead and drops the other two fields whatever the
+widgets say.
+
+A `config.yaml` holding
+
+```yaml
+tokens:
+  civitai: ...
+  venice_ai: <your Venice key>
+```
+
+lets `api_key` = `venice_ai` with `base_url` = `https://api.venice.ai/api/v1` authenticate without
+the key ever being written into the workflow.
