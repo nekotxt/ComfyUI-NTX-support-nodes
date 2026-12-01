@@ -270,7 +270,7 @@ class ChatPanel {
             for (const ref of turn.images) {
                 const img = el("img");
                 img.src = viewUrl(ref);
-                img.title = ref.filename;
+                img.title = ref.label ? `${ref.label}\n${ref.filename}` : ref.filename;
                 img.onerror = () => img.replaceWith(el("div", "ntx-chat-gone", "image no longer available"));
                 imgs.append(img);
             }

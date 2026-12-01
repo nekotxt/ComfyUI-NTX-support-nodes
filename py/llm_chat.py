@@ -20,6 +20,8 @@ panel ignores them unless it asked.
 A stored conversation is a list of turns:
     {"role": "user", "text": "...", "images": [{"filename": "...", "subfolder": "ntx_llm_chats", "type": "input"}]}
     {"role": "assistant", "text": "...", "reasoning": "...", "model": "...", "stopped": true}
+An image ref may also carry a "label": the text sent right before that image (OpenAI Chat's
+"Reference image 1:", or a video's header and frame timestamp).
 """
 
 import asyncio
@@ -77,7 +79,10 @@ def save_turns(name: str, turns: list[dict]):
 def clean_image_ref(ref) -> dict | None:
     if not isinstance(ref, dict) or not isinstance(ref.get("filename"), str) or not ref["filename"]:
         return None
-    return {"filename": ref["filename"], "subfolder": str(ref.get("subfolder") or ""), "type": str(ref.get("type") or "input")}
+    clean = {"filename": ref["filename"], "subfolder": str(ref.get("subfolder") or ""), "type": str(ref.get("type") or "input")}
+    if ref.get("label"):
+        clean["label"] = str(ref["label"])   # text sent right before the image (e.g. "Reference video 1 ...: 0.0 s")
+    return clean
 
 def clean_turns(turns) -> list[dict]:
     """Keep only well formed turns and fields, whatever the client or the file holds."""
@@ -129,7 +134,7 @@ def turns_to_messages(turns: list[dict], max_image_size: int, image_format: str,
         for ref in turn.get("images", []):
             try:
                 with Image.open(image_ref_path(ref)) as pil:
-                    urls.append(pil_to_data_url(pil, max_image_size, image_format))
+                    urls.append((ref.get("label", ""), pil_to_data_url(pil, max_image_size, image_format)))
             except FileNotFoundError:
                 missing += 1
             except Exception as e:
@@ -316,6 +321,7 @@ def messages_to_turns(messages: list, last_reasoning: str = "", model: str = "")
         content = message.get("content")
         texts, images = [], []
         if isinstance(content, list):
+            # text parts before an image are its label (kept with it); those after the last image are the message text
             for part in content:
                 if not isinstance(part, dict):
                     continue
@@ -324,7 +330,11 @@ def messages_to_turns(messages: list, last_reasoning: str = "", model: str = "")
                 elif part.get("type") == "image_url":
                     url = part.get("image_url", {}).get("url") if isinstance(part.get("image_url"), dict) else part.get("image_url")
                     ref = save_data_url_image(url)
+                    label = "\n".join(t for t in texts if t)
+                    texts = []
                     if ref:
+                        if label:
+                            ref["label"] = label
                         images.append(ref)
                     else:
                         skipped += 1

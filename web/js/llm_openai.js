@@ -186,6 +186,15 @@ app.registerExtension({
         });
         rowWidget.serialize = false;
 
+        // the video settings came after chat_name: kept after it (below the buttons), so the saved order of older
+        // workflows' widget values (..., extra_body, chat_name) still matches
+        for (const name of ["video_fps", "parsed_fps"]) {
+            const w = node.widgets.find((w) => w.name === name);
+            if (!w) continue;
+            node.widgets.splice(node.widgets.indexOf(w), 1);
+            node.widgets.push(w);
+        }
+
         node.setSize([node.size[0], Math.max(node.size[1], node.computeSize()[1])]);
     },
 });

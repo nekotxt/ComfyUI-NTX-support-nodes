@@ -9,7 +9,7 @@ so it accepts the *name* of a key instead of the key itself. The name is looked 
 neither knows it is the text sent as the key itself.
 
 chat_name ties the node to a saved chat (input/ntx_llm_chats, shared with the LLM Chat node). While no
-such chat is saved, the prompt follows the 'history' and image inputs; the Save button stores the
+such chat is saved, the prompt follows the 'history', image and video inputs; the Save button stores the
 resulting conversation, and from then on the saved chat is the context and those inputs are ignored.
 """
 
@@ -103,6 +103,46 @@ def split_images(image_inputs: dict) -> list:
             images.extend(batch[i] for i in range(batch.shape[0]))
     return images
 
+def split_videos(video_inputs: dict) -> list:
+    """The connected video slots, in slot order: each one a [T, H, W, C] batch of frames."""
+    return [video_inputs[name] for name in sorted(video_inputs, key=lambda n: int(n.removeprefix("video") or 0))
+            if video_inputs[name] is not None]
+
+def sample_video(frames, video_fps: float, parsed_fps: float) -> list[tuple[float, object]]:
+    """(time in seconds, frame) pairs, parsed_fps frames for each second of a video played at video_fps.
+    A parsed_fps at or above video_fps keeps every frame."""
+    total = int(frames.shape[0])
+    step = max(video_fps, 0.001) / max(parsed_fps, 0.001)
+    if step <= 1:
+        indices = list(range(total))
+    else:
+        indices, k = [], 0
+        while (i := round(k * step)) < total:
+            indices.append(i)
+            k += 1
+    return [(i / max(video_fps, 0.001), frames[i]) for i in indices]
+
+def format_seconds(t: float) -> str:
+    """0.0, 1.5, 0.33: one decimal at least, two at most"""
+    s = f"{t:.2f}".rstrip("0")
+    return s + "0" if s.endswith(".") else s
+
+def labelled_media(images: list, videos: list, video_fps: float, parsed_fps: float, to_url) -> list[tuple[str, str]]:
+    """(label, data URL) pairs in sending order. Images alone go unlabelled, as always; once a video is
+    connected every image is labelled 'Reference image i:' and every video 'Reference video k (...):', each of
+    its frames after its timestamp, so the model can tell the pictures from the clips (and the prompt can name them)."""
+    if not videos:
+        return [("", to_url(img)) for img in images]
+    media = [(f"Reference image {i}:", to_url(img)) for i, img in enumerate(images, 1)]
+    for k, frames in enumerate(videos, 1):
+        samples = sample_video(frames, video_fps, parsed_fps)
+        duration = format_seconds(frames.shape[0] / max(video_fps, 0.001))
+        header = f"Reference video {k} ({len(samples)} frame(s) of a {duration} s clip, in time order):"
+        for j, (t, frame) in enumerate(samples):
+            stamp = f"{format_seconds(t)} s"
+            media.append((f"{header}\n{stamp}" if j == 0 else stamp, to_url(frame)))
+    return media
+
 def image_to_data_url(image, max_size: int, image_format: str) -> str:
     """One [H, W, C] image tensor to a base64 data URL, the long side capped to max_size (0 = original size)."""
     array = (image[..., :3].clamp(0, 1).cpu().numpy() * 255).round().astype(np.uint8)
@@ -133,11 +173,17 @@ def content_to_text(content) -> str:
         return "".join(part.get("text", "") if isinstance(part, dict) else str(part) for part in content)
     return str(content)
 
-def user_message(prompt: str, image_urls: list[str]) -> dict:
-    """A user turn: plain text, or the images (in order) followed by the text."""
-    if not image_urls:
+def user_message(prompt: str, images: list) -> dict:
+    """A user turn: plain text, or the images (in order) followed by the text. Each image is a data URL, or a
+    (label, data URL) pair whose label, when not empty, is sent as a text part right before the image."""
+    if not images:
         return {"role": "user", "content": prompt}
-    content = [{"type": "image_url", "image_url": {"url": url}} for url in image_urls]
+    content = []
+    for image in images:
+        label, url = image if isinstance(image, tuple) else ("", image)
+        if label:
+            content.append({"type": "text", "text": label})
+        content.append({"type": "image_url", "image_url": {"url": url}})
     content.append({"type": "text", "text": prompt})
     return {"role": "user", "content": content}
 
@@ -214,7 +260,7 @@ class OpenAIChat(io.ComfyNode):
         return io.Schema(
             node_id=f"{ADDON_PREFIX}OpenAIChat",
             display_name=f"{ADDON_PREFIX} OpenAI Compatible Chat",
-            description="Send a prompt (and optional images) to any server exposing the OpenAI v1 chat completions API. "
+            description="Send a prompt (and optional images and videos) to any server exposing the OpenAI v1 chat completions API. "
                         "Chain several nodes through 'history' for a multi-turn conversation.",
             category=f"{ADDON_CATEGORY}/llm",
             hidden=[io.Hidden.unique_id, io.Hidden.extra_pnginfo],
@@ -253,11 +299,22 @@ class OpenAIChat(io.ComfyNode):
                 # shown under the 'List models' button (moved there by web/js/llm_openai.js)
                 io.String.Input("chat_name", default="", optional=True,
                     tooltip="A saved chat (see the New / Load / Save buttons). When it exists, its conversation is the context of "
-                            "this prompt and the 'history' and image inputs are ignored. Empty or not saved yet = use the inputs."),
+                            "this prompt and the 'history', image and video inputs are ignored. Empty or not saved yet = use the inputs."),
                 io.Autogrow.Input("images", template=io.Autogrow.TemplatePrefix(
                     io.Image.Input("image", optional=True,
                         tooltip="An image or a batch of images; every image is sent on its own, at its own size. Needs a vision model."),
                     prefix="image", min=1, max=16,
+                )),
+                # shown at the bottom of the node (moved there by web/js/llm_openai.js), so older workflows load unchanged
+                io.Float.Input("video_fps", default=24.0, min=1.0, max=240.0, step=0.01, round=0.001, optional=True,
+                    tooltip="Frame rate of the videos connected to the video inputs: it turns frame numbers into seconds."),
+                io.Float.Input("parsed_fps", default=1.0, min=0.1, max=60.0, step=0.1, round=0.01, optional=True,
+                    tooltip="Frames sent to the model for each second of video. A value at or above video_fps sends every frame."),
+                io.Autogrow.Input("videos", template=io.Autogrow.TemplatePrefix(
+                    io.Image.Input("video", optional=True,
+                        tooltip="The frames of a video (an IMAGE batch). parsed_fps frames per second of it are sent, each after "
+                                "its timestamp, under the label 'Reference video k'; images are then labelled 'Reference image i'."),
+                    prefix="video", min=1, max=8,
                 )),
             ],
             outputs=[
@@ -284,7 +341,8 @@ class OpenAIChat(io.ComfyNode):
     @classmethod
     def execute(cls, base_url, api_key, model, system_prompt, prompt, temperature, max_tokens, seed,
                 split_thinking, max_image_size, image_format, timeout, extra_body,
-                chat_name="", images: io.Autogrow.Type = None, history=None, parameters=None) -> io.NodeOutput:
+                chat_name="", images: io.Autogrow.Type = None, videos: io.Autogrow.Type = None,
+                video_fps=24.0, parsed_fps=1.0, history=None, parameters=None) -> io.NodeOutput:
         from .llm_chat import load_chat_history, merge_same_role   # llm_chat imports this module: imported late
         url = normalize_base_url(base_url) + "/chat/completions"
         key = resolve_api_key(api_key)
@@ -292,21 +350,25 @@ class OpenAIChat(io.ComfyNode):
         # first run: the inputs; once the chat is saved, its conversation replaces them
         saved = load_chat_history(chat_name, max_image_size, image_format)
         if saved is not None:
-            image_list = []
+            image_list, video_list = [], []
             past = saved
         else:
             image_list = split_images(images or {})
+            video_list = split_videos(videos or {})
             past = list(history or [])
 
         system_prompt = fill_parameters(system_prompt, parameters)
         prompt = fill_parameters(prompt, parameters)
-        turn = user_message(prompt, [image_to_data_url(img, max_image_size, image_format) for img in image_list])
+        media = labelled_media(image_list, video_list, video_fps, parsed_fps,
+                               lambda img: image_to_data_url(img, max_image_size, image_format))
+        turn = user_message(prompt, media)
         body = build_body(with_system(system_prompt, merge_same_role([*past, turn])), model, temperature, max_tokens, seed, extra_body)
 
         sizes = [tuple(img.shape[:2]) for img in image_list]
+        frames = [f"{len(sample_video(v, video_fps, parsed_fps))}/{v.shape[0]}" for v in video_list]
         logger.info(f"OpenAIChat: {url} model={body.get('model', '<server default>')} "
                     f"history={len(past)}{f' (chat {chat_name!r})' if saved is not None else ''} "
-                    f"images={sizes} key={'yes' if key else 'no'}")
+                    f"images={sizes}{f' video frames={frames}' if frames else ''} key={'yes' if key else 'no'}")
         result = http_json("POST", url, key, body, timeout)
 
         choices = result.get("choices") or []
