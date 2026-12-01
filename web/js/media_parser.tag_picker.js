@@ -328,15 +328,16 @@ app.registerExtension({
         const prompt = widgets.findIndex((w) => w.name === PROMPT_WIDGET);
         widgets.splice(prompt >= 0 ? prompt : widgets.length, 0, widget);
 
-        // LGraphNode.serialize writes each value at its widget's index, leaving a hole for the
-        // buttons, while configure reads the values back in order skipping them : without the
-        // hole closed, the prompt would be restored from the buttons' empty place
-        const onSerialize = node.onSerialize;
-        node.onSerialize = function (o) {
-            onSerialize?.apply(this, arguments);
-            if (Array.isArray(o.widgets_values) && this.widgets) {
-                o.widgets_values = this.widgets.flatMap((w, i) => (w.serialize === false ? [] : [o.widgets_values[i]]));
-            }
+        // workflows saved while an old onSerialize hook was active (frontend with compact
+        // widgets_values) carry a null prompt in widgets_values, but the right one in
+        // widgets_values_named : take it from there
+        const onConfigure = node.onConfigure;
+        node.onConfigure = function (info) {
+            const r = onConfigure?.apply(this, arguments);
+            const named = info?.widgets_values_named?.[PROMPT_WIDGET];
+            const w = this.widgets?.find((x) => x.name === PROMPT_WIDGET);
+            if (w && typeof named === "string" && info.widgets_values?.[0] == null) w.value = named;
+            return r;
         };
 
         // grown by the row of the buttons, so that the prompt keeps its height (a loaded node

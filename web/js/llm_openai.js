@@ -57,5 +57,46 @@ app.registerExtension({
             pickModel(node, window.event ?? app.canvas.last_mouse_event);
         });
         button.serialize = false;
+
+        // chat file controls (no behaviour yet). chat_name is saved with the workflow but kept out of the
+        // prompt sent to the server, which has no such input
+        const nameWidget = node.addWidget("text", "chat_name", "", () => {}, { serialize: false });
+        nameWidget.serialize = true;   // options.serialize only drops it from the prompt
+
+        injectCss();
+        const row = document.createElement("div");
+        row.className = "ntx-oai-chat-buttons";
+        for (const [label, title] of [["New", "Start a new chat"], ["Load", "Load a saved chat"], ["Save", "Save the chat"]]) {
+            const b = document.createElement("button");
+            b.type = "button";
+            b.textContent = label;
+            b.title = title;
+            b.onclick = (e) => e.stopPropagation();
+            row.append(b);
+        }
+        const rowWidget = node.addDOMWidget("chat_buttons", "NTX_CHAT_BUTTONS", row, {
+            serialize: false, hideOnZoom: false, margin: 4,
+            getValue: () => "", setValue: () => {},
+            getMinHeight: () => BUTTONS_HEIGHT, getMaxHeight: () => BUTTONS_HEIGHT,
+        });
+        rowWidget.serialize = false;
+
+        node.setSize([node.size[0], Math.max(node.size[1], node.computeSize()[1])]);
     },
 });
+
+const BUTTONS_HEIGHT = 24;
+const CSS = `
+.ntx-oai-chat-buttons { display:flex; gap:4px; width:100%; height:100%; box-sizing:border-box; }
+.ntx-oai-chat-buttons button { flex:1; min-width:0; border:1px solid var(--border-color, #3a4150); border-radius:6px;
+    background:var(--comfy-input-bg, #1e232c); color:var(--input-text, #c8cfda); font-size:12px; cursor:pointer; }
+.ntx-oai-chat-buttons button:hover { filter:brightness(1.3); }
+`;
+let cssInjected = false;
+function injectCss() {
+    if (cssInjected) return;
+    cssInjected = true;
+    const style = document.createElement("style");
+    style.textContent = CSS;
+    document.head.append(style);
+}
