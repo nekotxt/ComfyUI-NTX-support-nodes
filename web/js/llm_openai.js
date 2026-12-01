@@ -47,6 +47,60 @@ export async function pickModel(node, event) {
     });
 }
 
+// ----- saved chats (shared with llm_chat.js) ------------------------------------------------------------------------
+
+/** chat_YYYYMMDD_HHMMSS from the current time */
+export function newChatName() {
+    const d = new Date(), p = (n) => String(n).padStart(2, "0");
+    return `chat_${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}_${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`;
+}
+
+/** Names of the saved chats, most recent first */
+export async function listChats() {
+    const response = await api.fetchApi(`/${API_PREFIX}/llm_chat/list`);
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok || data.error) throw new Error(data.error ?? `HTTP ${response.status}`);
+    return data.chats ?? [];
+}
+
+/** A new chat name that is neither saved nor in `taken` (two clicks in the same second get _2, _3 ...) */
+export async function uniqueChatName(taken = []) {
+    let saved = [];
+    try { saved = await listChats(); } catch { /* the time stamp alone is nearly always unique */ }
+    const used = new Set([...saved, ...taken].map((n) => String(n).toLowerCase()));
+    const base = newChatName();
+    let name = base;
+    for (let i = 2; used.has(name.toLowerCase()); i++) name = `${base}_${i}`;
+    return name;
+}
+
+/** A menu of the saved chats at the pointer; calls onPick(name) with the chosen one */
+export async function pickChat(event, onPick) {
+    let chats;
+    try {
+        chats = await listChats();
+    } catch (e) {
+        toast("error", "Chat", String(e.message ?? e));
+        return;
+    }
+    if (chats.length === 0) {
+        toast("info", "Chat", "No saved conversations yet.");
+        return;
+    }
+    new LiteGraph.ContextMenu(chats, {
+        event,
+        title: "Conversations",
+        scale: Math.max(1, app.canvas.ds?.scale ?? 1),
+        callback: (value) => onPick(value),
+    });
+}
+
+function setWidgetValue(node, widget, value) {
+    widget.value = value;
+    widget.callback?.(value);
+    node.setDirtyCanvas(true, true);
+}
+
 app.registerExtension({
     name: API_PREFIX + ".llm_openai",
 
@@ -66,12 +120,18 @@ app.registerExtension({
         injectCss();
         const row = document.createElement("div");
         row.className = "ntx-oai-chat-buttons";
-        for (const [label, title] of [["New", "Start a new chat"], ["Load", "Load a saved chat"], ["Save", "Save the chat"]]) {
+        const actions = {
+            New: ["Give this node a new, unused chat name",
+                async () => setWidgetValue(node, nameWidget, await uniqueChatName([nameWidget.value]))],
+            Load: ["Pick one of the saved chats", (e) => pickChat(e, (name) => setWidgetValue(node, nameWidget, name))],
+            Save: ["Save the chat (not implemented yet)", () => {}],
+        };
+        for (const [label, [title, action]] of Object.entries(actions)) {
             const b = document.createElement("button");
             b.type = "button";
             b.textContent = label;
             b.title = title;
-            b.onclick = (e) => e.stopPropagation();
+            b.onclick = (e) => { e.stopPropagation(); action(e); };
             row.append(b);
         }
         const rowWidget = node.addDOMWidget("chat_buttons", "NTX_CHAT_BUTTONS", row, {

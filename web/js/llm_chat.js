@@ -8,7 +8,7 @@ import { app } from "../../../scripts/app.js";
 import { api } from "../../../scripts/api.js";
 
 import { ADDON_PREFIX, API_PREFIX } from "./config.js";
-import { pickModel, toast } from "./llm_openai.js";
+import { newChatName, pickChat, pickModel, toast, uniqueChatName } from "./llm_openai.js";
 
 const NODE_ID = ADDON_PREFIX + "LLMChat";
 const SETTINGS = ["base_url", "api_key", "model", "system_prompt", "temperature", "max_tokens", "max_turns",
@@ -80,11 +80,6 @@ function isValidName(name) {
     return /^[\w][\w .\-]{0,99}$/u.test(name) && !name.endsWith(".");
 }
 
-function newChatName() {
-    const d = new Date(), p = (n) => String(n).padStart(2, "0");
-    return `chat_${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}_${p(d.getHours())}${p(d.getMinutes())}${p(d.getSeconds())}`;
-}
-
 function isNodeAlive(node) {
     return !!node?.graph && node.graph.getNodeById(node.id) === node;
 }
@@ -142,7 +137,7 @@ class ChatPanel {
         this.nameLabel = el("div", "ntx-chat-name");
         const btnNew = el("button", "", "New");
         btnNew.title = "Start a new conversation (the current one stays saved)";
-        btnNew.onclick = () => this.setName(newChatName());
+        btnNew.onclick = async () => this.setName(await uniqueChatName([this.name]));
         const btnOpen = el("button", "", "Open…");
         btnOpen.title = "Switch to another saved conversation";
         btnOpen.onclick = (e) => this.openMenu(e);
@@ -338,24 +333,8 @@ class ChatPanel {
         try { await this.save([]); } catch (e) { toast("error", "Chat", String(e.message ?? e)); }
     }
 
-    async openMenu(event) {
-        let chats;
-        try {
-            chats = (await jsonOrThrow(await api.fetchApi(`/${API_PREFIX}/llm_chat/list`))).chats ?? [];
-        } catch (e) {
-            toast("error", "Chat", String(e.message ?? e));
-            return;
-        }
-        if (chats.length === 0) {
-            toast("info", "Chat", "No saved conversations yet.");
-            return;
-        }
-        new LiteGraph.ContextMenu(chats, {
-            event,
-            title: "Conversations",
-            scale: Math.max(1, app.canvas.ds?.scale ?? 1),
-            callback: (value) => this.setName(value),
-        });
+    openMenu(event) {
+        pickChat(event, (name) => this.setName(name));
     }
 
     async addFiles(files) {
