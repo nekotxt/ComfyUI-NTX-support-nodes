@@ -30,7 +30,7 @@ from server import PromptServer
 
 from ..config_variables import ADDON_PREFIX, ADDON_CATEGORY, API_PREFIX, API_TOKENS
 from .logging import logger
-from .utils import LLM_HISTORY_TYPE
+from .utils import DICT_TYPE, LLM_HISTORY_TYPE
 
 # ===== HELPERS ============================================================================================================================
 
@@ -185,6 +185,15 @@ def split_reasoning(text: str, reasoning: str, split_thinking: bool) -> tuple[st
         reasoning = "\n\n".join([t for t in [reasoning.strip(), thought.strip()] if t])
     return text.strip(), reasoning.strip()
 
+def fill_parameters(text: str, parameters) -> str:
+    """Replace each {key} of the parameters dictionary in text with str(value). Plain text replacement, so other
+    braces (JSON examples, unknown tags) are left untouched."""
+    if not text or not isinstance(parameters, dict):
+        return text
+    for key, value in parameters.items():
+        text = text.replace("{" + str(key) + "}", "" if value is None else str(value))
+    return text
+
 # ===== LAST HISTORY OF EACH NODE ==========================================================================================================
 
 # The history output of each OpenAIChat node's latest run, for its 'Save' button (see llm_chat.py, route
@@ -210,6 +219,9 @@ class OpenAIChat(io.ComfyNode):
             category=f"{ADDON_CATEGORY}/llm",
             hidden=[io.Hidden.unique_id, io.Hidden.extra_pnginfo],
             inputs=[
+                DICT_TYPE.Input("parameters", optional=True,
+                    tooltip="Values for {tags} in the system prompt and the prompt: each key replaces {key} with its value, "
+                            "e.g. {\"charname\": \"Mario\"} turns {charname} into Mario. Unknown tags are left as they are."),
                 LLM_HISTORY_TYPE.Input("history", optional=True,
                     tooltip="The conversation so far, from the 'history' output of another chat node. This turn is added after it."),
                 io.String.Input("base_url", default=DEFAULT_BASE_URL,
@@ -254,6 +266,8 @@ class OpenAIChat(io.ComfyNode):
                 io.String.Output("raw_response"),
                 LLM_HISTORY_TYPE.Output("history",
                     tooltip="The incoming history plus this turn's question and answer (without the system prompt and the reasoning)."),
+                io.String.Output("system_prompt", tooltip="The system prompt as sent, after the parameters were filled in."),
+                io.String.Output("user_prompt", tooltip="The prompt as sent, after the parameters were filled in."),
             ],
         )
 
@@ -270,7 +284,7 @@ class OpenAIChat(io.ComfyNode):
     @classmethod
     def execute(cls, base_url, api_key, model, system_prompt, prompt, temperature, max_tokens, seed,
                 split_thinking, max_image_size, image_format, timeout, extra_body,
-                chat_name="", images: io.Autogrow.Type = None, history=None) -> io.NodeOutput:
+                chat_name="", images: io.Autogrow.Type = None, history=None, parameters=None) -> io.NodeOutput:
         from .llm_chat import load_chat_history, merge_same_role   # llm_chat imports this module: imported late
         url = normalize_base_url(base_url) + "/chat/completions"
         key = resolve_api_key(api_key)
@@ -284,6 +298,8 @@ class OpenAIChat(io.ComfyNode):
             image_list = split_images(images or {})
             past = list(history or [])
 
+        system_prompt = fill_parameters(system_prompt, parameters)
+        prompt = fill_parameters(prompt, parameters)
         turn = user_message(prompt, [image_to_data_url(img, max_image_size, image_format) for img in image_list])
         body = build_body(with_system(system_prompt, merge_same_role([*past, turn])), model, temperature, max_tokens, seed, extra_body)
 
@@ -307,7 +323,7 @@ class OpenAIChat(io.ComfyNode):
         # the answer goes back without its reasoning: models expect earlier turns as plain answers
         new_history = [*merge_same_role([*past, turn]), {"role": "assistant", "content": text}]
         remember_history(cls.hidden.extra_pnginfo, cls.hidden.unique_id, new_history, reasoning, body.get("model", ""))
-        return io.NodeOutput(text, reasoning, json.dumps(result, indent=2, ensure_ascii=False), new_history)
+        return io.NodeOutput(text, reasoning, json.dumps(result, indent=2, ensure_ascii=False), new_history, system_prompt, prompt)
 
 # ===== API ROUTES =========================================================================================================================
 
