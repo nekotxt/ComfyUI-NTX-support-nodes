@@ -95,6 +95,40 @@ export async function pickChat(event, onPick) {
     });
 }
 
+async function confirmDialog(title, message) {
+    const dialog = app.extensionManager?.dialog;
+    if (dialog?.confirm) return !!(await dialog.confirm({ title, message }));
+    return window.confirm(message);
+}
+
+/** Save the history output of the node's latest run under chat_name (a new name when empty) */
+async function saveHistory(node, nameWidget) {
+    let name = String(nameWidget.value ?? "").trim();
+    if (!name) {
+        name = await uniqueChatName();
+        setWidgetValue(node, nameWidget, name);
+    }
+    const post = (overwrite) => api.fetchApi(`/${API_PREFIX}/llm_chat/save_history`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ workflow_id: app.rootGraph?.id ?? "", node_id: String(node.id), name, overwrite }),
+    });
+    try {
+        let response = await post(false);
+        let data = await response.json().catch(() => ({}));
+        if (response.status === 409 && data.exists) {
+            if (!(await confirmDialog("Save chat", `A chat named "${name}" already exists. Replace it?`))) return;
+            response = await post(true);
+            data = await response.json().catch(() => ({}));
+        }
+        if (!response.ok || data.error) throw new Error(data.error ?? `HTTP ${response.status}`);
+        const lost = data.skipped_images ? ` (${data.skipped_images} image(s) given by URL were not kept)` : "";
+        toast("success", "Chat saved", `${data.turns} message(s) saved as "${name}"${lost}`);
+    } catch (e) {
+        toast("error", "Save chat failed", String(e.message ?? e));
+    }
+}
+
 function setWidgetValue(node, widget, value) {
     widget.value = value;
     widget.callback?.(value);
@@ -112,10 +146,21 @@ app.registerExtension({
         });
         button.serialize = false;
 
-        // chat file controls (no behaviour yet). chat_name is saved with the workflow but kept out of the
-        // prompt sent to the server, which has no such input
-        const nameWidget = node.addWidget("text", "chat_name", "", () => {}, { serialize: false });
-        nameWidget.serialize = true;   // options.serialize only drops it from the prompt
+        // chat_name is the node's last widget input: shown under the button, with the chat buttons below it.
+        // It stays the last saved value, as when this file created it, so older workflows load unchanged
+        const nameWidget = node.widgets.find((w) => w.name === "chat_name");
+        if (!nameWidget) return;
+        node.widgets.splice(node.widgets.indexOf(nameWidget), 1);
+        node.widgets.splice(node.widgets.indexOf(button) + 1, 0, nameWidget);
+
+        // a workflow saved while an old frontend-only chat_name widget had a serialization bug holds null:
+        // a null text value breaks other extensions' prompt building (e.g. Custom-Scripts' presetText)
+        const onConfigure = node.onConfigure;
+        node.onConfigure = function () {
+            const r = onConfigure?.apply(this, arguments);
+            if (nameWidget.value == null) nameWidget.value = "";
+            return r;
+        };
 
         injectCss();
         const row = document.createElement("div");
@@ -124,7 +169,7 @@ app.registerExtension({
             New: ["Give this node a new, unused chat name",
                 async () => setWidgetValue(node, nameWidget, await uniqueChatName([nameWidget.value]))],
             Load: ["Pick one of the saved chats", (e) => pickChat(e, (name) => setWidgetValue(node, nameWidget, name))],
-            Save: ["Save the chat (not implemented yet)", () => {}],
+            Save: ["Save this node's history (from its latest run) as the chat named in chat_name", () => saveHistory(node, nameWidget)],
         };
         for (const [label, [title, action]] of Object.entries(actions)) {
             const b = document.createElement("button");

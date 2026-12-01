@@ -22,6 +22,7 @@ A stored conversation is a list of turns:
 """
 
 import asyncio
+import base64
 import hashlib
 import json
 import os
@@ -38,7 +39,7 @@ import folder_paths
 from ..config_variables import ADDON_PREFIX, ADDON_CATEGORY, API_PREFIX, SETTINGS_SOLVER
 from .logging import logger
 from .utils import LLM_HISTORY_TYPE
-from .llm_openai import (DEFAULT_BASE_URL, build_body, content_to_text, normalize_base_url, pil_to_data_url,
+from .llm_openai import (DEFAULT_BASE_URL, LAST_HISTORY, build_body, content_to_text, normalize_base_url, pil_to_data_url,
                          resolve_api_key, split_images, split_reasoning, with_system, user_message)
 
 # ===== STORAGE ============================================================================================================================
@@ -141,6 +142,20 @@ def turns_to_messages(turns: list[dict], max_image_size: int, image_format: str,
         if warnings is not None:
             warnings.append(message)
     return merge_same_role(messages)
+
+def load_chat_history(name: str, max_image_size: int, image_format: str) -> list[dict] | None:
+    """The saved chat as OpenAI messages, or None when there is no such chat (no name, not saved yet, invalid name)."""
+    name = (name or "").strip()
+    if not name:
+        return None
+    try:
+        path = chat_path(name)
+    except ValueError as e:
+        logger.warning(f"OpenAIChat: {e}; using the inputs")
+        return None
+    if not path.is_file():
+        return None
+    return turns_to_messages(load_turns(name), max_image_size, image_format)
 
 def merge_same_role(messages: list[dict]) -> list[dict]:
     """Join consecutive messages of the same role (left by deleted turns): many chat templates require
@@ -268,6 +283,80 @@ async def llm_chat_save(request):
         turns = clean_turns(data.get("turns", []))
         save_turns(name, turns)
         return web.json_response({"turns": turns})
+    except Exception as e:
+        return error_response(e)
+
+def save_data_url_image(url: str) -> dict | None:
+    """A base64 data URL to a file in temp/ntx_llm_chat, named by its content. None for other URLs."""
+    match = re.match(r"data:image/(png|jpeg|jpg|webp|gif);base64,(.*)", url or "", re.S)
+    if not match:
+        return None
+    raw = base64.b64decode(match[2])
+    ext = "jpg" if match[1] in ("jpeg", "jpg") else match[1]
+    name = f"history_{hashlib.sha1(raw).hexdigest()[:20]}.{ext}"
+    folder = os.path.join(folder_paths.get_temp_directory(), COLLECT_SUBFOLDER)
+    path = os.path.join(folder, name)
+    if not os.path.isfile(path):
+        os.makedirs(folder, exist_ok=True)
+        with open(path + ".new", "wb") as f:
+            f.write(raw)
+        os.replace(path + ".new", path)
+    return {"filename": name, "subfolder": COLLECT_SUBFOLDER, "type": "temp"}
+
+def messages_to_turns(messages: list, last_reasoning: str = "", model: str = "") -> tuple[list[dict], int]:
+    """OpenAI messages (an LLM_HISTORY) to stored chat turns; images in data URLs become temp files.
+    Returns the turns and how many images could not be kept (remote URLs)."""
+    turns, skipped = [], 0
+    for message in messages or []:
+        role = message.get("role") if isinstance(message, dict) else None
+        if role not in ("user", "assistant"):
+            continue                                   # system prompts belong to the node, not the chat
+        content = message.get("content")
+        texts, images = [], []
+        if isinstance(content, list):
+            for part in content:
+                if not isinstance(part, dict):
+                    continue
+                if part.get("type") == "text":
+                    texts.append(str(part.get("text") or ""))
+                elif part.get("type") == "image_url":
+                    url = part.get("image_url", {}).get("url") if isinstance(part.get("image_url"), dict) else part.get("image_url")
+                    ref = save_data_url_image(url)
+                    if ref:
+                        images.append(ref)
+                    else:
+                        skipped += 1
+        else:
+            texts.append(content_to_text(content))
+        turn = {"role": role, "text": "\n\n".join(t for t in texts if t)}
+        if role == "user":
+            turn["images"] = images
+        turns.append(turn)
+    if turns and turns[-1]["role"] == "assistant":
+        if last_reasoning:
+            turns[-1]["reasoning"] = last_reasoning
+        if model:
+            turns[-1]["model"] = model
+    return clean_turns(turns), skipped
+
+@PromptServer.instance.routes.post(f"/{API_PREFIX}/llm_chat/save_history")
+async def llm_chat_save_history(request):
+    """Save the history output of an OpenAIChat node's latest run as a chat: {workflow_id, node_id, name, overwrite}."""
+    data = await request.json()
+    name = data.get("name", "")
+    try:
+        last = LAST_HISTORY.get((str(data.get("workflow_id") or ""), str(data.get("node_id") or "")))
+        if last is None:
+            return error_response(RuntimeError("This node has no history yet: run the workflow first "
+                                               "(the history is kept in memory until ComfyUI restarts)"), 404)
+        path = chat_path(name)
+        if path.exists() and not data.get("overwrite"):
+            return web.json_response({"exists": True}, status=409)
+        if CHAT_LOCKS.get(name) and CHAT_LOCKS[name].locked():
+            return error_response(RuntimeError("An answer is still being generated for this chat"), 409)
+        turns, skipped = messages_to_turns(last["history"], last.get("reasoning", ""), last.get("model", ""))
+        save_turns(name, turns)
+        return web.json_response({"name": name, "turns": len(turns), "skipped_images": skipped})
     except Exception as e:
         return error_response(e)
 

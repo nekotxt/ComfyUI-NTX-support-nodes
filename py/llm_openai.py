@@ -7,6 +7,10 @@ The API key widget is saved inside the workflow (and in the metadata of every im
 so it accepts the *name* of a key instead of the key itself. The name is looked up first in the
 `tokens:` section of the node pack's config.yaml, then in the environment variables; only when
 neither knows it is the text sent as the key itself.
+
+chat_name ties the node to a saved chat (llm_chats folder, shared with the LLM Chat node). While no
+such chat is saved, the prompt follows the 'history' and image inputs; the Save button stores the
+resulting conversation, and from then on the saved chat is the context and those inputs are ignored.
 """
 
 import base64
@@ -181,6 +185,18 @@ def split_reasoning(text: str, reasoning: str, split_thinking: bool) -> tuple[st
         reasoning = "\n\n".join([t for t in [reasoning.strip(), thought.strip()] if t])
     return text.strip(), reasoning.strip()
 
+# ===== LAST HISTORY OF EACH NODE ==========================================================================================================
+
+# The history output of each OpenAIChat node's latest run, for its 'Save' button (see llm_chat.py, route
+# llm_chat/save_history). Kept in memory only: keyed by (workflow id, node id), as the frontend knows both.
+LAST_HISTORY: dict[tuple[str, str], dict] = {}
+
+def remember_history(extra_pnginfo, unique_id, history: list, reasoning: str, model: str):
+    workflow = (extra_pnginfo or {}).get("workflow") if isinstance(extra_pnginfo, dict) else None
+    workflow_id = str((workflow or {}).get("id") or "")
+    if unique_id is not None:
+        LAST_HISTORY[(workflow_id, str(unique_id))] = {"history": history, "reasoning": reasoning, "model": model}
+
 # ===== NODES ==============================================================================================================================
 
 class OpenAIChat(io.ComfyNode):
@@ -192,6 +208,7 @@ class OpenAIChat(io.ComfyNode):
             description="Send a prompt (and optional images) to any server exposing the OpenAI v1 chat completions API. "
                         "Chain several nodes through 'history' for a multi-turn conversation.",
             category=f"{ADDON_CATEGORY}/llm",
+            hidden=[io.Hidden.unique_id, io.Hidden.extra_pnginfo],
             inputs=[
                 LLM_HISTORY_TYPE.Input("history", optional=True,
                     tooltip="The conversation so far, from the 'history' output of another chat node. This turn is added after it."),
@@ -221,6 +238,10 @@ class OpenAIChat(io.ComfyNode):
                 io.String.Input("extra_body", multiline=True, default="", advanced=True,
                     tooltip="JSON object merged into the request body, e.g. {\"top_p\": 0.9} or "
                             "{\"max_completion_tokens\": 2000, \"max_tokens\": null}. A null value removes the key."),
+                # shown under the 'List models' button (moved there by web/js/llm_openai.js)
+                io.String.Input("chat_name", default="", optional=True,
+                    tooltip="A saved chat (see the New / Load / Save buttons). When it exists, its conversation is the context of "
+                            "this prompt and the 'history' and image inputs are ignored. Empty or not saved yet = use the inputs."),
                 io.Autogrow.Input("images", template=io.Autogrow.TemplatePrefix(
                     io.Image.Input("image", optional=True,
                         tooltip="An image or a batch of images; every image is sent on its own, at its own size. Needs a vision model."),
@@ -237,19 +258,38 @@ class OpenAIChat(io.ComfyNode):
         )
 
     @classmethod
+    def fingerprint_inputs(cls, chat_name="", **kwargs):
+        # a saved chat is read at run time: run again when its file changes (e.g. after 'Save')
+        from .llm_chat import chat_path
+        try:
+            stat = chat_path(chat_name).stat()
+            return (stat.st_mtime_ns, stat.st_size)
+        except (OSError, ValueError):
+            return None
+
+    @classmethod
     def execute(cls, base_url, api_key, model, system_prompt, prompt, temperature, max_tokens, seed,
                 split_thinking, max_image_size, image_format, timeout, extra_body,
-                images: io.Autogrow.Type = None, history=None) -> io.NodeOutput:
+                chat_name="", images: io.Autogrow.Type = None, history=None) -> io.NodeOutput:
+        from .llm_chat import load_chat_history, merge_same_role   # llm_chat imports this module: imported late
         url = normalize_base_url(base_url) + "/chat/completions"
         key = resolve_api_key(api_key)
-        image_list = split_images(images or {})
-        past = list(history or [])
+
+        # first run: the inputs; once the chat is saved, its conversation replaces them
+        saved = load_chat_history(chat_name, max_image_size, image_format)
+        if saved is not None:
+            image_list = []
+            past = saved
+        else:
+            image_list = split_images(images or {})
+            past = list(history or [])
 
         turn = user_message(prompt, [image_to_data_url(img, max_image_size, image_format) for img in image_list])
-        body = build_body(with_system(system_prompt, [*past, turn]), model, temperature, max_tokens, seed, extra_body)
+        body = build_body(with_system(system_prompt, merge_same_role([*past, turn])), model, temperature, max_tokens, seed, extra_body)
 
         sizes = [tuple(img.shape[:2]) for img in image_list]
-        logger.info(f"OpenAIChat: {url} model={body.get('model', '<server default>')} history={len(past)} "
+        logger.info(f"OpenAIChat: {url} model={body.get('model', '<server default>')} "
+                    f"history={len(past)}{f' (chat {chat_name!r})' if saved is not None else ''} "
                     f"images={sizes} key={'yes' if key else 'no'}")
         result = http_json("POST", url, key, body, timeout)
 
@@ -265,7 +305,8 @@ class OpenAIChat(io.ComfyNode):
             logger.warning("OpenAIChat: the answer was cut by max_tokens")
 
         # the answer goes back without its reasoning: models expect earlier turns as plain answers
-        new_history = [*past, turn, {"role": "assistant", "content": text}]
+        new_history = [*merge_same_role([*past, turn]), {"role": "assistant", "content": text}]
+        remember_history(cls.hidden.extra_pnginfo, cls.hidden.unique_id, new_history, reasoning, body.get("model", ""))
         return io.NodeOutput(text, reasoning, json.dumps(result, indent=2, ensure_ascii=False), new_history)
 
 # ===== API ROUTES =========================================================================================================================
