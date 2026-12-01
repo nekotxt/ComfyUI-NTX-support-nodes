@@ -26,6 +26,7 @@ from server import PromptServer
 
 from ..config_variables import ADDON_PREFIX, ADDON_CATEGORY, API_PREFIX, API_TOKENS
 from .logging import logger
+from .utils import LLM_HISTORY_TYPE
 
 # ===== HELPERS ============================================================================================================================
 
@@ -101,7 +102,11 @@ def split_images(image_inputs: dict) -> list:
 def image_to_data_url(image, max_size: int, image_format: str) -> str:
     """One [H, W, C] image tensor to a base64 data URL, the long side capped to max_size (0 = original size)."""
     array = (image[..., :3].clamp(0, 1).cpu().numpy() * 255).round().astype(np.uint8)
-    pil = Image.fromarray(array)
+    return pil_to_data_url(Image.fromarray(array), max_size, image_format)
+
+def pil_to_data_url(pil: Image.Image, max_size: int, image_format: str) -> str:
+    """A PIL image to a base64 data URL, the long side capped to max_size (0 = original size)."""
+    pil = pil.convert("RGB")
     if max_size > 0 and max(pil.size) > max_size:
         scale = max_size / max(pil.size)
         pil = pil.resize((max(1, round(pil.width * scale)), max(1, round(pil.height * scale))), Image.LANCZOS)
@@ -124,6 +129,58 @@ def content_to_text(content) -> str:
         return "".join(part.get("text", "") if isinstance(part, dict) else str(part) for part in content)
     return str(content)
 
+def user_message(prompt: str, image_urls: list[str]) -> dict:
+    """A user turn: plain text, or the images (in order) followed by the text."""
+    if not image_urls:
+        return {"role": "user", "content": prompt}
+    content = [{"type": "image_url", "image_url": {"url": url}} for url in image_urls]
+    content.append({"type": "text", "text": prompt})
+    return {"role": "user", "content": content}
+
+def with_system(system_prompt: str, messages: list[dict]) -> list[dict]:
+    """Prepend the system prompt, unless it is empty or the conversation already opens with its own."""
+    if not system_prompt.strip() or (messages and messages[0].get("role") == "system"):
+        return list(messages)
+    return [{"role": "system", "content": system_prompt}, *messages]
+
+def build_body(messages: list[dict], model: str, temperature: float, max_tokens: int, seed: int, extra_body: str) -> dict:
+    """The chat completions request body; optional fields only when set, extra_body merged last (null removes a key)."""
+    body = {"messages": messages, "stream": False}
+    if model.strip():
+        body["model"] = model.strip()
+    if temperature >= 0:
+        body["temperature"] = temperature
+    if max_tokens > 0:
+        body["max_tokens"] = max_tokens
+    if seed > 0:
+        body["seed"] = seed
+    if extra_body.strip():
+        try:
+            extra = json.loads(extra_body)
+        except json.JSONDecodeError as e:
+            raise ValueError(f"extra_body is not valid JSON: {e}") from None
+        if not isinstance(extra, dict):
+            raise ValueError("extra_body must be a JSON object")
+        for k, v in extra.items():
+            if v is None:
+                body.pop(k, None)
+            else:
+                body[k] = v
+    return body
+
+def split_reasoning(text: str, reasoning: str, split_thinking: bool) -> tuple[str, str]:
+    """Move inline <think>...</think> blocks out of the answer into the reasoning."""
+    if not split_thinking:
+        return text, reasoning.strip()
+    thoughts = THINK_RE.findall(text)
+    if thoughts:
+        text = THINK_RE.sub("", text)
+        reasoning = "\n\n".join([t for t in [reasoning.strip(), *[t.strip() for t in thoughts]] if t])
+    elif "</think>" in text:  # opening tag consumed by the chat template
+        thought, _, text = text.partition("</think>")
+        reasoning = "\n\n".join([t for t in [reasoning.strip(), thought.strip()] if t])
+    return text.strip(), reasoning.strip()
+
 # ===== NODES ==============================================================================================================================
 
 class OpenAIChat(io.ComfyNode):
@@ -132,9 +189,12 @@ class OpenAIChat(io.ComfyNode):
         return io.Schema(
             node_id=f"{ADDON_PREFIX}OpenAIChat",
             display_name=f"{ADDON_PREFIX} OpenAI Compatible Chat",
-            description="Send a prompt (and optional images) to any server exposing the OpenAI v1 chat completions API.",
+            description="Send a prompt (and optional images) to any server exposing the OpenAI v1 chat completions API. "
+                        "Chain several nodes through 'history' for a multi-turn conversation.",
             category=f"{ADDON_CATEGORY}/llm",
             inputs=[
+                LLM_HISTORY_TYPE.Input("history", optional=True,
+                    tooltip="The conversation so far, from the 'history' output of another chat node. This turn is added after it."),
                 io.String.Input("base_url", default=DEFAULT_BASE_URL,
                     tooltip="API root, e.g. https://api.openai.com/v1, http://192.168.1.10:1234/v1, https://openrouter.ai/api/v1. "
                             "A bare host gets /v1 appended; a full .../chat/completions URL is accepted too."),
@@ -171,75 +231,42 @@ class OpenAIChat(io.ComfyNode):
                 io.String.Output("text"),
                 io.String.Output("reasoning"),
                 io.String.Output("raw_response"),
+                LLM_HISTORY_TYPE.Output("history",
+                    tooltip="The incoming history plus this turn's question and answer (without the system prompt and the reasoning)."),
             ],
         )
 
     @classmethod
     def execute(cls, base_url, api_key, model, system_prompt, prompt, temperature, max_tokens, seed,
                 split_thinking, max_image_size, image_format, timeout, extra_body,
-                images: io.Autogrow.Type = None) -> io.NodeOutput:
+                images: io.Autogrow.Type = None, history=None) -> io.NodeOutput:
         url = normalize_base_url(base_url) + "/chat/completions"
         key = resolve_api_key(api_key)
         image_list = split_images(images or {})
+        past = list(history or [])
 
-        messages = []
-        if system_prompt.strip():
-            messages.append({"role": "system", "content": system_prompt})
-        if image_list:
-            content = [{"type": "image_url", "image_url": {"url": image_to_data_url(img, max_image_size, image_format)}}
-                       for img in image_list]
-            content.append({"type": "text", "text": prompt})
-            messages.append({"role": "user", "content": content})
-        else:
-            messages.append({"role": "user", "content": prompt})
-
-        body = {"messages": messages, "stream": False}
-        if model.strip():
-            body["model"] = model.strip()
-        if temperature >= 0:
-            body["temperature"] = temperature
-        if max_tokens > 0:
-            body["max_tokens"] = max_tokens
-        if seed > 0:
-            body["seed"] = seed
-        if extra_body.strip():
-            try:
-                extra = json.loads(extra_body)
-            except json.JSONDecodeError as e:
-                raise ValueError(f"extra_body is not valid JSON: {e}") from None
-            if not isinstance(extra, dict):
-                raise ValueError("extra_body must be a JSON object")
-            for k, v in extra.items():
-                if v is None:
-                    body.pop(k, None)
-                else:
-                    body[k] = v
+        turn = user_message(prompt, [image_to_data_url(img, max_image_size, image_format) for img in image_list])
+        body = build_body(with_system(system_prompt, [*past, turn]), model, temperature, max_tokens, seed, extra_body)
 
         sizes = [tuple(img.shape[:2]) for img in image_list]
-        logger.info(f"OpenAIChat: {url} model={body.get('model', '<server default>')} images={sizes} key={'yes' if key else 'no'}")
+        logger.info(f"OpenAIChat: {url} model={body.get('model', '<server default>')} history={len(past)} "
+                    f"images={sizes} key={'yes' if key else 'no'}")
         result = http_json("POST", url, key, body, timeout)
 
         choices = result.get("choices") or []
         if not choices:
             raise RuntimeError(f"No choices in the response: {json.dumps(result)[:1000]}")
         message = choices[0].get("message") or {}
-        text = content_to_text(message.get("content"))
-        reasoning = content_to_text(message.get("reasoning_content") or message.get("reasoning"))
-
-        if split_thinking:
-            thoughts = THINK_RE.findall(text)
-            if thoughts:
-                text = THINK_RE.sub("", text)
-                reasoning = "\n\n".join([t for t in [reasoning, *[t.strip() for t in thoughts]] if t])
-            elif "</think>" in text:  # opening tag consumed by the chat template
-                thought, _, text = text.partition("</think>")
-                reasoning = "\n\n".join([t for t in [reasoning, thought.strip()] if t])
-            text = text.strip()
+        text, reasoning = split_reasoning(content_to_text(message.get("content")),
+                                          content_to_text(message.get("reasoning_content") or message.get("reasoning")),
+                                          split_thinking)
 
         if choices[0].get("finish_reason") == "length":
             logger.warning("OpenAIChat: the answer was cut by max_tokens")
 
-        return io.NodeOutput(text, reasoning, json.dumps(result, indent=2, ensure_ascii=False))
+        # the answer goes back without its reasoning: models expect earlier turns as plain answers
+        new_history = [*past, turn, {"role": "assistant", "content": text}]
+        return io.NodeOutput(text, reasoning, json.dumps(result, indent=2, ensure_ascii=False), new_history)
 
 # ===== API ROUTES =========================================================================================================================
 

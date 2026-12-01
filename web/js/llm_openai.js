@@ -7,11 +7,11 @@ import { ADDON_PREFIX, API_PREFIX } from "./config.js";
 
 const NODE_ID = ADDON_PREFIX + "OpenAIChat";
 
-function toast(severity, summary, detail) {
+export function toast(severity, summary, detail) {
     app.extensionManager?.toast?.add({ severity, summary, detail, life: 5000 });
 }
 
-async function pickModel(node, event) {
+export async function pickModel(node, event) {
     const get = (name) => node.widgets?.find((w) => w.name === name);
     const modelWidget = get("model");
     if (!modelWidget) return;
