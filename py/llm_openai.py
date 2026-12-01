@@ -8,7 +8,7 @@ so it accepts the *name* of a key instead of the key itself. The name is looked 
 `tokens:` section of the node pack's config.yaml, then in the environment variables; only when
 neither knows it is the text sent as the key itself.
 
-chat_name ties the node to a saved chat (llm_chats folder, shared with the LLM Chat node). While no
+chat_name ties the node to a saved chat (input/ntx_llm_chats, shared with the LLM Chat node). While no
 such chat is saved, the prompt follows the 'history' and image inputs; the Save button stores the
 resulting conversation, and from then on the saved chat is the context and those inputs are ignored.
 """

@@ -13,10 +13,10 @@ import { newChatName, pickChat, pickModel, toast, uniqueChatName } from "./llm_o
 const NODE_ID = ADDON_PREFIX + "LLMChat";
 const SETTINGS = ["base_url", "api_key", "model", "system_prompt", "temperature", "max_tokens", "max_turns",
                   "split_thinking", "seed", "max_image_size", "image_format", "timeout", "extra_body"];
-// pasted images go to the ComfyUI temp folder, which ComfyUI empties at every startup:
-// older conversations keep their text, their images show as "no longer available"
-const UPLOAD_SUBFOLDER = "ntx_llm_chat";
-const UPLOAD_TYPE = "temp";
+// pasted images go next to the chats, in input/ntx_llm_chats. Older conversations may point to the temp
+// folder, which ComfyUI empties at every startup: those images show as "no longer available"
+const UPLOAD_SUBFOLDER = "ntx_llm_chats";
+const UPLOAD_TYPE = "input";
 const PANEL_MIN_HEIGHT = 340;
 
 const CSS = `
@@ -382,7 +382,7 @@ class ChatPanel {
         const known = new Set(this.pending.map((ref) => `${ref.type}/${ref.subfolder}/${ref.filename}`));
         for (const ref of media) {
             const key = `${ref.type}/${ref.subfolder}/${ref.filename}`;
-            if (!known.has(key)) { known.add(key); this.pending.push({ filename: ref.filename, subfolder: ref.subfolder ?? "", type: ref.type ?? "temp" }); }
+            if (!known.has(key)) { known.add(key); this.pending.push({ filename: ref.filename, subfolder: ref.subfolder ?? "", type: ref.type ?? "input" }); }
         }
         this.showNotice(media.length === 1 ? "1 image collected" : `${media.length} images collected`);
         this.render();

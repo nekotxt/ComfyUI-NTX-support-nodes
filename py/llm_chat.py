@@ -2,22 +2,23 @@
 
 The panel talks to the server through the routes below, without going through the queue, and the
 answers stream in as they are generated. Each conversation is a JSON file in
-user/default/NTX-support-nodes/llm_chats/<chat_name>.json, so it survives restarts and is never
+input/ntx_llm_chats/<chat_name>.json, so it survives restarts and is never
 written into the workflow or the metadata of saved images; the node only stores the chat name.
-Images attached in the panel are uploaded to the ComfyUI temp folder (ntx_llm_chat subfolder) and the
-conversation keeps a reference to them, not their pixels. ComfyUI empties its temp folder at every
-startup, so the images of older conversations disappear: their turns are then sent as text only.
+Images attached in the panel are uploaded to the same folder (input/ntx_llm_chats) and the
+conversation keeps a reference to them, not their pixels. Conversations saved before the images moved
+there may point to the temp folder, which ComfyUI empties at startup: such missing images are left out
+and their turns are sent as text only.
 
 When the workflow is queued the node outputs the conversation, so its last answer (or the whole
 history, for an OpenAI Compatible Chat node) can feed the rest of the graph.
 
 Images can also come from the graph: the panel's 'Collect media' button runs only this node (and what
-feeds its image inputs), the node saves the images to the same temp subfolder and reports them in its
+feeds its image inputs), the node saves the images to the same folder and reports them in its
 UI output, and the panel adds them to the message being written. A normal run reports them too, but the
 panel ignores them unless it asked.
 
 A stored conversation is a list of turns:
-    {"role": "user", "text": "...", "images": [{"filename": "...", "subfolder": "ntx_llm_chat", "type": "temp"}]}
+    {"role": "user", "text": "...", "images": [{"filename": "...", "subfolder": "ntx_llm_chats", "type": "input"}]}
     {"role": "assistant", "text": "...", "reasoning": "...", "model": "...", "stopped": true}
 """
 
@@ -28,6 +29,8 @@ import json
 import os
 import re
 
+from pathlib import Path
+
 import aiohttp
 import numpy as np
 from aiohttp import web
@@ -36,7 +39,7 @@ from comfy_api.latest import io
 from server import PromptServer
 import folder_paths
 
-from ..config_variables import ADDON_PREFIX, ADDON_CATEGORY, API_PREFIX, SETTINGS_SOLVER
+from ..config_variables import ADDON_PREFIX, ADDON_CATEGORY, API_PREFIX
 from .logging import logger
 from .utils import LLM_HISTORY_TYPE
 from .llm_openai import (DEFAULT_BASE_URL, LAST_HISTORY, build_body, content_to_text, normalize_base_url, pil_to_data_url,
@@ -44,8 +47,8 @@ from .llm_openai import (DEFAULT_BASE_URL, LAST_HISTORY, build_body, content_to_
 
 # ===== STORAGE ============================================================================================================================
 
-CHATS_DIR = SETTINGS_SOLVER.solve_path("llm_chats", force_user=True)
-COLLECT_SUBFOLDER = "ntx_llm_chat"     # temp subfolder, shared with the panel uploads
+CHATS_DIR = Path(folder_paths.get_input_directory()) / "ntx_llm_chats"
+IMAGES_SUBFOLDER = "ntx_llm_chats"     # input subfolder of the chat images, next to the chats (as the panel uploads)
 CHAT_NAME_RE = re.compile(r"[\w][\w .\-]{0,99}")
 
 def chat_path(name: str):
@@ -115,7 +118,7 @@ def trim_turns(turns: list[dict], max_turns: int) -> list[dict]:
 
 def turns_to_messages(turns: list[dict], max_image_size: int, image_format: str, warnings: list | None = None) -> list[dict]:
     """Stored turns to OpenAI messages; images are read from disk and inlined as data URLs.
-    Images whose file is gone (temp folder emptied at startup) are left out with a single notice."""
+    Images whose file is gone (deleted, or in the temp folder emptied at startup) are left out with a single notice."""
     messages = []
     missing = 0
     for turn in turns:
@@ -136,8 +139,7 @@ def turns_to_messages(turns: list[dict], max_image_size: int, image_format: str,
                     warnings.append(message)
         messages.append(user_message(turn["text"], urls))
     if missing:
-        message = (f"{missing} image(s) of earlier messages are no longer available (ComfyUI empties its temp "
-                   f"folder at startup) and were left out")
+        message = f"{missing} image(s) of earlier messages are no longer available and were left out"
         logger.info(f"LLMChat: {message}")
         if warnings is not None:
             warnings.append(message)
@@ -287,24 +289,24 @@ async def llm_chat_save(request):
         return error_response(e)
 
 def save_data_url_image(url: str) -> dict | None:
-    """A base64 data URL to a file in temp/ntx_llm_chat, named by its content. None for other URLs."""
+    """A base64 data URL to a file in input/ntx_llm_chats, named by its content. None for other URLs."""
     match = re.match(r"data:image/(png|jpeg|jpg|webp|gif);base64,(.*)", url or "", re.S)
     if not match:
         return None
     raw = base64.b64decode(match[2])
     ext = "jpg" if match[1] in ("jpeg", "jpg") else match[1]
     name = f"history_{hashlib.sha1(raw).hexdigest()[:20]}.{ext}"
-    folder = os.path.join(folder_paths.get_temp_directory(), COLLECT_SUBFOLDER)
+    folder = os.path.join(folder_paths.get_input_directory(), IMAGES_SUBFOLDER)
     path = os.path.join(folder, name)
     if not os.path.isfile(path):
         os.makedirs(folder, exist_ok=True)
         with open(path + ".new", "wb") as f:
             f.write(raw)
         os.replace(path + ".new", path)
-    return {"filename": name, "subfolder": COLLECT_SUBFOLDER, "type": "temp"}
+    return {"filename": name, "subfolder": IMAGES_SUBFOLDER, "type": "input"}
 
 def messages_to_turns(messages: list, last_reasoning: str = "", model: str = "") -> tuple[list[dict], int]:
-    """OpenAI messages (an LLM_HISTORY) to stored chat turns; images in data URLs become temp files.
+    """OpenAI messages (an LLM_HISTORY) to stored chat turns; images in data URLs become files in input/ntx_llm_chats.
     Returns the turns and how many images could not be kept (remote URLs)."""
     turns, skipped = [], 0
     for message in messages or []:
@@ -450,16 +452,16 @@ async def llm_chat_send(request):
 # ===== NODES ==============================================================================================================================
 
 def save_collected_image(image) -> dict:
-    """One [H, W, C] image tensor to a PNG in temp/ntx_llm_chat, named by its content so a rerun reuses the file."""
+    """One [H, W, C] image tensor to a PNG in input/ntx_llm_chats, named by its content so a rerun reuses the file."""
     array = (image[..., :3].clamp(0, 1).cpu().numpy() * 255).round().astype(np.uint8)
     name = f"collected_{hashlib.sha1(array.tobytes() + str(array.shape).encode()).hexdigest()[:20]}.png"
-    folder = os.path.join(folder_paths.get_temp_directory(), COLLECT_SUBFOLDER)
+    folder = os.path.join(folder_paths.get_input_directory(), IMAGES_SUBFOLDER)
     path = os.path.join(folder, name)
     if not os.path.isfile(path):
         os.makedirs(folder, exist_ok=True)
         Image.fromarray(array).save(path + ".new.png", compress_level=4)
         os.replace(path + ".new.png", path)
-    return {"filename": name, "subfolder": COLLECT_SUBFOLDER, "type": "temp"}
+    return {"filename": name, "subfolder": IMAGES_SUBFOLDER, "type": "input"}
 
 class LLMChat(io.ComfyNode):
     @classmethod
@@ -472,7 +474,7 @@ class LLMChat(io.ComfyNode):
             category=f"{ADDON_CATEGORY}/llm",
             inputs=[
                 io.String.Input("chat_name", default="",
-                    tooltip="Name of the conversation, stored in user/default/NTX-support-nodes/llm_chats. Nodes with the same "
+                    tooltip="Name of the conversation, stored in input/ntx_llm_chats. Nodes with the same "
                             "name share the conversation."),
                 io.String.Input("base_url", default=DEFAULT_BASE_URL,
                     tooltip="API root, e.g. https://api.openai.com/v1, http://192.168.1.10:1234/v1, https://openrouter.ai/api/v1."),
