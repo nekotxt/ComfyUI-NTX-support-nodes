@@ -9,8 +9,11 @@ so it accepts the *name* of a key instead of the key itself. The name is looked 
 neither knows it is the text sent as the key itself.
 
 chat_name ties the node to a saved chat (input/ntx_llm_chats, shared with the LLM Chat node). While no
-such chat is saved, the prompt follows the 'history', image and video inputs; the Save button stores the
-resulting conversation, and from then on the saved chat is the context and those inputs are ignored.
+such chat is saved, the prompt follows the 'history' input; the Save button stores the resulting
+conversation, and from then on the saved chat is the context and 'history' is ignored.
+The images and videos of a saved chat always sit in its first message: at every run they are replaced by
+the ones currently connected (none connected = none sent), so adding a third image to the inputs makes it
+'Reference image 3' of the whole chat. Keeping them coherent with the conversation is up to the user.
 """
 
 import base64
@@ -187,6 +190,21 @@ def user_message(prompt: str, images: list) -> dict:
     content.append({"type": "text", "text": prompt})
     return {"role": "user", "content": content}
 
+def replace_media(message: dict, media: list) -> dict:
+    """The user message with its images (and the label text part right before each of them) replaced by media."""
+    content = message.get("content")
+    parts = [{"type": "text", "text": content_to_text(content)}] if not isinstance(content, list) else content
+    texts = []
+    for i, part in enumerate(parts):
+        if not isinstance(part, dict) or part.get("type") != "text":
+            continue
+        following = parts[i + 1] if i + 1 < len(parts) else None
+        if isinstance(following, dict) and following.get("type") == "image_url":
+            continue                                   # an image's label goes with the image
+        if part.get("text"):
+            texts.append(str(part["text"]))
+    return user_message("\n\n".join(texts), media)
+
 def with_system(system_prompt: str, messages: list[dict]) -> list[dict]:
     """Prepend the system prompt, unless it is empty or the conversation already opens with its own."""
     if not system_prompt.strip() or (messages and messages[0].get("role") == "system"):
@@ -299,7 +317,8 @@ class OpenAIChat(io.ComfyNode):
                 # shown under the 'List models' button (moved there by web/js/llm_openai.js)
                 io.String.Input("chat_name", default="", optional=True,
                     tooltip="A saved chat (see the New / Load / Save buttons). When it exists, its conversation is the context of "
-                            "this prompt and the 'history', image and video inputs are ignored. Empty or not saved yet = use the inputs."),
+                            "this prompt and 'history' is ignored; the connected images and videos replace the ones of its first "
+                            "message (none connected = none sent). Empty or not saved yet = use the 'history' input."),
                 io.Autogrow.Input("images", template=io.Autogrow.TemplatePrefix(
                     io.Image.Input("image", optional=True,
                         tooltip="An image or a batch of images; every image is sent on its own, at its own size. Needs a vision model."),
@@ -347,21 +366,25 @@ class OpenAIChat(io.ComfyNode):
         url = normalize_base_url(base_url) + "/chat/completions"
         key = resolve_api_key(api_key)
 
-        # first run: the inputs; once the chat is saved, its conversation replaces them
-        saved = load_chat_history(chat_name, max_image_size, image_format)
-        if saved is not None:
-            image_list, video_list = [], []
-            past = saved
-        else:
-            image_list = split_images(images or {})
-            video_list = split_videos(videos or {})
-            past = list(history or [])
+        # first run: the history input; once the chat is saved, its conversation replaces it
+        saved = load_chat_history(chat_name, max_image_size, image_format, drop_first_images=True)
+        past = saved if saved is not None else list(history or [])
 
+        image_list = split_images(images or {})
+        video_list = split_videos(videos or {})
         system_prompt = fill_parameters(system_prompt, parameters)
         prompt = fill_parameters(prompt, parameters)
         media = labelled_media(image_list, video_list, video_fps, parsed_fps,
                                lambda img: image_to_data_url(img, max_image_size, image_format))
-        turn = user_message(prompt, media)
+        # a saved chat's media always sit in its first message, rebuilt from the current inputs at every run
+        # (none connected = none sent); the new message carries only the prompt
+        first = next((i for i, m in enumerate(past) if m.get("role") == "user"), None) if saved is not None else None
+        if first is not None:
+            past = list(past)
+            past[first] = replace_media(past[first], media)
+            turn = user_message(prompt, [])
+        else:
+            turn = user_message(prompt, media)
         body = build_body(with_system(system_prompt, merge_same_role([*past, turn])), model, temperature, max_tokens, seed, extra_body)
 
         sizes = [tuple(img.shape[:2]) for img in image_list]

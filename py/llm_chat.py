@@ -150,8 +150,9 @@ def turns_to_messages(turns: list[dict], max_image_size: int, image_format: str,
             warnings.append(message)
     return merge_same_role(messages)
 
-def load_chat_history(name: str, max_image_size: int, image_format: str) -> list[dict] | None:
-    """The saved chat as OpenAI messages, or None when there is no such chat (no name, not saved yet, invalid name)."""
+def load_chat_history(name: str, max_image_size: int, image_format: str, drop_first_images: bool = False) -> list[dict] | None:
+    """The saved chat as OpenAI messages, or None when there is no such chat (no name, not saved yet, invalid name).
+    drop_first_images leaves out the images of the first user message (OpenAI Chat replaces them with its inputs)."""
     name = (name or "").strip()
     if not name:
         return None
@@ -162,7 +163,12 @@ def load_chat_history(name: str, max_image_size: int, image_format: str) -> list
         return None
     if not path.is_file():
         return None
-    return turns_to_messages(load_turns(name), max_image_size, image_format)
+    turns = load_turns(name)
+    if drop_first_images:
+        first = next((t for t in turns if t["role"] == "user"), None)
+        if first is not None:
+            first["images"] = []
+    return turns_to_messages(turns, max_image_size, image_format)
 
 def merge_same_role(messages: list[dict]) -> list[dict]:
     """Join consecutive messages of the same role (left by deleted turns): many chat templates require
