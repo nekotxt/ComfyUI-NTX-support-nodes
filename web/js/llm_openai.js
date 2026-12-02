@@ -101,7 +101,8 @@ async function confirmDialog(title, message) {
     return window.confirm(message);
 }
 
-/** Save the history output of the node's latest run under chat_name (a new name when empty) */
+/** Save the history output of the node's latest run under chat_name (a new name when empty).
+ *  Returns the saved run's turn id, or null when nothing was saved. */
 async function saveHistory(node, nameWidget) {
     let name = String(nameWidget.value ?? "").trim();
     if (!name) {
@@ -117,15 +118,17 @@ async function saveHistory(node, nameWidget) {
         let response = await post(false);
         let data = await response.json().catch(() => ({}));
         if (response.status === 409 && data.exists) {
-            if (!(await confirmDialog("Save chat", `A chat named "${name}" already exists. Replace it?`))) return;
+            if (!(await confirmDialog("Save chat", `A chat named "${name}" already exists. Replace it?`))) return null;
             response = await post(true);
             data = await response.json().catch(() => ({}));
         }
         if (!response.ok || data.error) throw new Error(data.error ?? `HTTP ${response.status}`);
         const lost = data.skipped_images ? ` (${data.skipped_images} image(s) given by URL were not kept)` : "";
         toast("success", "Chat saved", `${data.turns} message(s) saved as "${name}"${lost}`);
+        return data.turn_id ?? "";
     } catch (e) {
         toast("error", "Save chat failed", String(e.message ?? e));
+        return null;
     }
 }
 
@@ -159,6 +162,7 @@ app.registerExtension({
         node.onConfigure = function () {
             const r = onConfigure?.apply(this, arguments);
             if (nameWidget.value == null) nameWidget.value = "";
+            refreshSave();                                   // defined below; configure runs after nodeCreated
             return r;
         };
 
@@ -169,8 +173,16 @@ app.registerExtension({
             New: ["Give this node a new, unused chat name",
                 async () => setWidgetValue(node, nameWidget, await uniqueChatName([nameWidget.value]))],
             Load: ["Pick one of the saved chats", (e) => pickChat(e, (name) => setWidgetValue(node, nameWidget, name))],
-            Save: ["Save this node's history (from its latest run) as the chat named in chat_name", () => saveHistory(node, nameWidget)],
+            Save: ["Save this node's history (from its latest run) as the chat named in chat_name. "
+                   + "'Save *' = the latest run added a turn that is not saved yet", async () => {
+                const turnId = await saveHistory(node, nameWidget);
+                if (turnId == null) return;
+                node.properties ??= {};
+                node.properties.ntx_saved_turn = turnId || node.properties.ntx_last_turn || "";
+                refreshSave();
+            }],
         };
+        const buttons = {};
         for (const [label, [title, action]] of Object.entries(actions)) {
             const b = document.createElement("button");
             b.type = "button";
@@ -178,7 +190,27 @@ app.registerExtension({
             b.title = title;
             b.onclick = (e) => { e.stopPropagation(); action(e); };
             row.append(b);
+            buttons[label] = b;
         }
+
+        // 'Save *' while the latest run's turn (reported by the node as ui.ntx_turn) is not the one last saved.
+        // Both ids are kept in the node's properties, so the mark survives reloads; a cached run re-sends the same id
+        const refreshSave = () => {
+            const last = node.properties?.ntx_last_turn;
+            const dirty = !!last && last !== node.properties?.ntx_saved_turn;
+            buttons.Save.textContent = dirty ? "Save *" : "Save";
+        };
+        const onExecuted = node.onExecuted;
+        node.onExecuted = function (output) {
+            const r = onExecuted?.apply(this, arguments);
+            const turnId = output?.ntx_turn?.[0];
+            if (turnId) {
+                this.properties ??= {};
+                this.properties.ntx_last_turn = turnId;
+                refreshSave();
+            }
+            return r;
+        };
         const rowWidget = node.addDOMWidget("chat_buttons", "NTX_CHAT_BUTTONS", row, {
             serialize: false, hideOnZoom: false, margin: 4,
             getValue: () => "", setValue: () => {},

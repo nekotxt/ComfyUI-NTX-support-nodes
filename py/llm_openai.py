@@ -24,6 +24,7 @@ import re
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 
 import numpy as np
 from PIL import Image
@@ -264,11 +265,15 @@ def fill_parameters(text: str, parameters) -> str:
 # llm_chat/save_history). Kept in memory only: keyed by (workflow id, node id), as the frontend knows both.
 LAST_HISTORY: dict[tuple[str, str], dict] = {}
 
-def remember_history(extra_pnginfo, unique_id, history: list, reasoning: str, model: str):
+def remember_history(extra_pnginfo, unique_id, history: list, reasoning: str, model: str) -> str:
+    """Keep the run's history for 'Save'; returns the run's turn id, which the node reports to the frontend
+    (its Save button shows '*' while the latest turn id differs from the one last saved)."""
     workflow = (extra_pnginfo or {}).get("workflow") if isinstance(extra_pnginfo, dict) else None
     workflow_id = str((workflow or {}).get("id") or "")
+    turn_id = uuid.uuid4().hex
     if unique_id is not None:
-        LAST_HISTORY[(workflow_id, str(unique_id))] = {"history": history, "reasoning": reasoning, "model": model}
+        LAST_HISTORY[(workflow_id, str(unique_id))] = {"history": history, "reasoning": reasoning, "model": model, "turn_id": turn_id}
+    return turn_id
 
 # ===== NODES ==============================================================================================================================
 
@@ -407,8 +412,10 @@ class OpenAIChat(io.ComfyNode):
 
         # the answer goes back without its reasoning: models expect earlier turns as plain answers
         new_history = [*merge_same_role([*past, turn]), {"role": "assistant", "content": text}]
-        remember_history(cls.hidden.extra_pnginfo, cls.hidden.unique_id, new_history, reasoning, body.get("model", ""))
-        return io.NodeOutput(text, reasoning, json.dumps(result, indent=2, ensure_ascii=False), new_history, system_prompt, prompt)
+        turn_id = remember_history(cls.hidden.extra_pnginfo, cls.hidden.unique_id, new_history, reasoning, body.get("model", ""))
+        # a cached run re-sends this same id, so only a real new turn marks the chat as unsaved
+        return io.NodeOutput(text, reasoning, json.dumps(result, indent=2, ensure_ascii=False), new_history, system_prompt, prompt,
+                             ui={"ntx_turn": [turn_id]})
 
 # ===== API ROUTES =========================================================================================================================
 

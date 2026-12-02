@@ -374,7 +374,7 @@ async def llm_chat_save_history(request):
             return error_response(RuntimeError("An answer is still being generated for this chat"), 409)
         turns, skipped = messages_to_turns(last["history"], last.get("reasoning", ""), last.get("model", ""))
         save_turns(name, turns)
-        return web.json_response({"name": name, "turns": len(turns), "skipped_images": skipped})
+        return web.json_response({"name": name, "turns": len(turns), "skipped_images": skipped, "turn_id": last.get("turn_id", "")})
     except Exception as e:
         return error_response(e)
 
