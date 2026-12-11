@@ -3285,6 +3285,40 @@ An HTTP error, an unreachable server or an answer without choices stops the work
 server's message. An answer cut short by `max_tokens` is returned as it is, with a warning in the
 console.
 
+#### Chats with branches
+
+When `chat_name` is set, every run is recorded in the chat file `input/ntx_llm_chats/<chat_name>.json`
+(the folder of the LLM Chat node): the prompt as sent and the answer, under an id that tells where the
+exchange sits in the conversation. Root exchanges are `1`, `2`, `3`…; the replies to exchange `2.2` are
+`2.2.1`, `2.2.2`… So the conversation leading to any exchange is the chain of its prefixes:
+`2.2.1` is `2` → `2.2` → `2.2.1`.
+
+`chat_id` names the exchange the next run continues from. The run sends the conversation down to it
+plus the new prompt, and is recorded as its next child. An empty `chat_id` starts a new root, after
+whatever the `history` input brings (that history is recorded with the root).
+
+- **Rerolling** with the same `chat_id` records siblings: `2.1`, `2.2`, `2.3`…, each one kept.
+- **Save** keeps the exchange just rolled: it becomes `chat_id`, so the next run is its reply.
+- **Pick** moves `chat_id` to any recorded exchange, to go back and branch from an earlier point.
+
+For example: roll `1`, change the prompt and roll `2`, Save (`chat_id` = `2`); write the next prompt
+and roll `2.1`, reroll `2.2`, Save (`chat_id` = `2.2`); the next prompt is sent after `2` and `2.2`
+and recorded as `2.2.1`.
+
+The images and videos of a chat always sit in the message of its root exchange (after any `history`
+it started from): at every run they are replaced by the ones connected now (none connected = none
+sent). A root exchange keeps a copy of the images it was sent with, for reference.
+
+Since only the conversation down to `chat_id` matters, new branches recorded in the file do not make
+the node run again: queueing the workflow for downstream changes reuses the cached answer. Changing
+`chat_id` (Save, Pick) does.
+
+Chats saved before branches existed are linear lists; they are read as a single chain `1`, `1.1`,
+`1.1.1`…, continued from their last message, and rewritten in the new format at the next run. The LLM
+Chat panel shows a chat with branches down to its saved exchange, read only.
+
+With an empty `chat_name` nothing is recorded and the node only follows its `history` input.
+
 ### Inputs
 
 | Input | Type | Description |
@@ -3303,6 +3337,8 @@ console.
 | `image_format` | COMBO | Encoding of the images sent: `jpeg` (quality 92, default) or `png`. |
 | `timeout` | INT | Seconds to wait for the answer, `5` to `3600`, default `300`. |
 | `extra_body` | STRING (multiline) | A JSON object merged into the request, overriding the fields above. A `null` value removes a field. Empty = nothing added. |
+| `chat_name` | STRING (optional) | The chat file every run is recorded in (see *Chats with branches*). Empty = nothing recorded; only `history` is the context. |
+| `chat_id` | STRING (optional) | The exchange the next run continues from, e.g. `2.2`. Empty = a new root. Set by **Save** and **Pick**; shown as the last widget of the node. |
 
 ### Outputs
 
@@ -3317,6 +3353,16 @@ console.
 - **List models** button — asks the server at `base_url` (with the key resolved from `api_key`) for
   its `/models` list and shows the model ids in a menu; picking one fills the `model` widget. When
   the server cannot be reached or rejects the key, a notification shows its error message.
+- **New** — gives the node a new, unused chat name and clears `chat_id`: the next run starts the chat.
+- **Load** — picks one of the saved chats; `chat_id` becomes its saved exchange (for an old linear
+  chat, its last message).
+- **Save** — sets `chat_id` to the exchange the latest run recorded, so the next run replies to it,
+  and marks it as the chat's saved exchange. It reads **Save \*** while the latest run recorded an
+  exchange that is not `chat_id` yet.
+- **Pick** — lists every exchange of the chat as an indented tree, each with the start of its prompt
+  and answer (hover for more), the current one highlighted. Clicking one makes it `chat_id`; **New
+  root** clears it.
+- Typing another chat name moves `chat_id` to that chat's saved exchange.
 
 ### Example
 

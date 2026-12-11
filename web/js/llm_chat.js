@@ -104,6 +104,7 @@ class ChatPanel {
         this.error = "";
         this.controller = null;
         this.loadedName = null;
+        this.readOnly = false;    // a chat with branches, made by an OpenAI Compatible Chat node: shown, not changed
         this.collecting = 0;      // time 'Collect media' queued this node; its next UI output is attached
         this.build();
     }
@@ -215,9 +216,11 @@ class ChatPanel {
         this.nameLabel.textContent = this.name || "(no chat name)";
         this.nameLabel.title = this.name;
         this.btnSend.textContent = this.busy ? "Stop" : "Send";
+        this.btnSend.disabled = this.readOnly && !this.busy;
+        this.btnSend.title = this.readOnly ? "This chat has branches (made by an OpenAI Compatible Chat node): it can only be read here" : "";
         // stays clickable while collecting: a run rejected before it starts reports nothing back
         this.btnCollect.textContent = this.collecting ? "Collecting…" : "Collect media";
-        this.btnClear.disabled = this.busy || this.turns.length === 0;
+        this.btnClear.disabled = this.busy || this.readOnly || this.turns.length === 0;
 
         const atBottom = this.log.scrollHeight - this.log.scrollTop - this.log.clientHeight < 30;
         this.log.replaceChildren();
@@ -229,6 +232,8 @@ class ChatPanel {
         if (this.live) {
             this.log.append(this.renderTurn({ role: "assistant", text: this.live.text || "…", reasoning: this.live.reasoning }, -1, false));
         }
+        if (this.readOnly) this.log.append(el("div", "ntx-chat-stopped",
+            "Read only: this chat has branches (made by an OpenAI Compatible Chat node); shown down to its saved exchange."));
         if (this.error) this.log.append(el("div", "ntx-chat-error", this.error));
         if (atBottom) this.log.scrollTop = this.log.scrollHeight;   // follow the answer unless scrolled up
 
@@ -257,7 +262,7 @@ class ChatPanel {
                 head.append(a);
             };
             action("copy", "Copy the text", () => navigator.clipboard?.writeText(turn.text));
-            if (!this.busy) {
+            if (!this.busy && !this.readOnly) {
                 if (isLastAnswer) action("regenerate", "Ask again for this answer", () => this.send(true));
                 if (turn.role === "user" && index === this.turns.length - 1) action("retry", "Ask for an answer to this message", () => this.send(true));
                 action("delete", "Delete this message", () => this.deleteTurn(index));
@@ -292,6 +297,7 @@ class ChatPanel {
     async load() {
         const name = this.name;
         this.error = "";
+        this.readOnly = false;
         if (!isValidName(name)) {
             this.turns = [];
             this.error = name ? `Invalid chat name "${name}"` : "";
@@ -303,6 +309,7 @@ class ChatPanel {
             const data = await jsonOrThrow(await api.fetchApi(`/${API_PREFIX}/llm_chat/load?name=${encodeURIComponent(name)}`));
             if (name !== this.name) return;     // renamed meanwhile
             this.turns = data.turns ?? [];
+            this.readOnly = !!data.read_only;
             this.loadedName = name;
         } catch (e) {
             this.turns = [];
@@ -407,7 +414,7 @@ class ChatPanel {
     }
 
     async send(regenerate = false) {
-        if (this.busy) return;
+        if (this.busy || this.readOnly) return;
         if (!isValidName(this.name)) {
             if (this.name) { toast("error", "Chat", `Invalid chat name "${this.name}"`); return; }
             this.widget("chat_name").value = newChatName();   // no name yet: start a new chat

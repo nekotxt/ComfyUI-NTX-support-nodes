@@ -22,6 +22,9 @@ A stored conversation is a list of turns:
     {"role": "assistant", "text": "...", "reasoning": "...", "model": "...", "stopped": true}
 An image ref may also carry a "label": the text sent right before that image (OpenAI Chat's
 "Reference image 1:", or a video's header and frame timestamp).
+
+The OpenAI Compatible Chat node keeps its chats as trees of exchanges instead (version 2, see TREE CHATS below).
+This panel shows such a chat down to its saved exchange, and does not change it.
 """
 
 import asyncio
@@ -30,6 +33,7 @@ import hashlib
 import json
 import os
 import re
+import threading
 
 from pathlib import Path
 
@@ -44,7 +48,7 @@ import folder_paths
 from ..config_variables import ADDON_PREFIX, ADDON_CATEGORY, API_PREFIX
 from .logging import logger
 from .utils import LLM_HISTORY_TYPE
-from .llm_openai import (DEFAULT_BASE_URL, LAST_HISTORY, build_body, content_to_text, normalize_base_url, pil_to_data_url,
+from .llm_openai import (DEFAULT_BASE_URL, build_body, content_to_text, normalize_base_url, pil_to_data_url,
                          resolve_api_key, split_images, split_reasoning, with_system, user_message)
 
 # ===== STORAGE ============================================================================================================================
@@ -59,22 +63,46 @@ def chat_path(name: str):
         raise ValueError(f"Invalid chat name '{name}': use letters, digits, spaces, '_', '-' and '.' (up to 100 characters)")
     return CHATS_DIR / f"{name}.json"
 
-def load_turns(name: str) -> list[dict]:
+def read_chat_file(name: str):
+    """The raw content of the chat file, or None when there is no such file."""
     path = chat_path(name)
     if not path.is_file():
-        return []
+        return None
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        return json.loads(path.read_text(encoding="utf-8"))
     except Exception as e:
         raise ValueError(f"Cannot read chat '{name}': {e}") from None
+
+def is_tree(data) -> bool:
+    return isinstance(data, dict) and data.get("version") == 2
+
+def is_tree_chat(name: str) -> bool:
+    try:
+        return is_tree(read_chat_file(name))
+    except ValueError:
+        return False
+
+def load_turns(name: str) -> list[dict]:
+    """The conversation as a list of turns. A tree chat (version 2) gives the path to its head."""
+    data = read_chat_file(name)
+    if data is None:
+        return []
+    if is_tree(data):
+        tree = clean_tree(data)
+        return path_turns(tree, tree["head"])
     return clean_turns(data.get("turns", []) if isinstance(data, dict) else data)
 
-def save_turns(name: str, turns: list[dict]):
+def write_chat_file(name: str, data: dict):
     path = chat_path(name)
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(".json_new")
-    tmp.write_text(json.dumps({"version": 1, "turns": turns}, indent=2, ensure_ascii=False), encoding="utf-8")
+    tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
     os.replace(tmp, path)
+
+def save_turns(name: str, turns: list[dict]):
+    if is_tree_chat(name):
+        raise ValueError(TREE_READ_ONLY)
+    write_chat_file(name, {"version": 1, "turns": turns})
 
 def clean_image_ref(ref) -> dict | None:
     if not isinstance(ref, dict) or not isinstance(ref.get("filename"), str) or not ref["filename"]:
@@ -150,26 +178,6 @@ def turns_to_messages(turns: list[dict], max_image_size: int, image_format: str,
             warnings.append(message)
     return merge_same_role(messages)
 
-def load_chat_history(name: str, max_image_size: int, image_format: str, drop_first_images: bool = False) -> list[dict] | None:
-    """The saved chat as OpenAI messages, or None when there is no such chat (no name, not saved yet, invalid name).
-    drop_first_images leaves out the images of the first user message (OpenAI Chat replaces them with its inputs)."""
-    name = (name or "").strip()
-    if not name:
-        return None
-    try:
-        path = chat_path(name)
-    except ValueError as e:
-        logger.warning(f"OpenAIChat: {e}; using the inputs")
-        return None
-    if not path.is_file():
-        return None
-    turns = load_turns(name)
-    if drop_first_images:
-        first = next((t for t in turns if t["role"] == "user"), None)
-        if first is not None:
-            first["images"] = []
-    return turns_to_messages(turns, max_image_size, image_format)
-
 def merge_same_role(messages: list[dict]) -> list[dict]:
     """Join consecutive messages of the same role (left by deleted turns): many chat templates require
     user and assistant to alternate and reject the request otherwise."""
@@ -194,6 +202,181 @@ def transcript(turns: list[dict]) -> str:
         images = f" [{len(turn['images'])} image(s)]" if turn.get("images") else ""
         parts.append(f"{label}{images}:\n{turn['text']}")
     return "\n\n".join(parts)
+
+# ===== TREE CHATS (version 2) =============================================================================================================
+#
+# The OpenAI Compatible Chat node records every exchange it rolls (its prompt and the answer) under an id that is the
+# path from the root of the chat: roots are 1, 2, 3 ...; the children of 2.2 are 2.2.1, 2.2.2 ... so the linear
+# conversation leading to any exchange is the chain of its prefixes (2.2.1 -> 2, 2.2, 2.2.1).
+#     {"version": 2, "head": "2.2", "nodes": {"2": {"user": {"text": "...", "images": [...]},
+#                                                   "assistant": {"text": "...", "reasoning": "...", "model": "..."},
+#                                                   "context": [turns], "created": "..."}, ...}}
+# "context" (root exchanges only) holds the conversation that came from the node's history input before it.
+# "head" is the exchange saved last: opening the chat starts from there, and the LLM Chat panel shows the path to it.
+# Linear chats (version 1) are read as a single chain 1, 1.1, 1.1.1 ... and rewritten as trees on the first new exchange.
+
+TREE_READ_ONLY = ("This chat has branches (it was made by an OpenAI Compatible Chat node): "
+                  "it can be read here, but not changed")
+CHAT_ID_RE = re.compile(r"[1-9]\d{0,5}(?:\.[1-9]\d{0,5})*")
+TREE_LOCKS: dict[str, threading.Lock] = {}
+TREE_LOCKS_GUARD = threading.Lock()
+
+def tree_lock(name: str) -> threading.Lock:
+    with TREE_LOCKS_GUARD:
+        return TREE_LOCKS.setdefault(name.strip().lower(), threading.Lock())   # file names are case-insensitive on Windows
+
+def id_key(chat_id: str) -> tuple:
+    return tuple(int(p) for p in chat_id.split("."))
+
+def parent_id(chat_id: str) -> str:
+    return chat_id.rpartition(".")[0]
+
+def path_ids(chat_id: str) -> list[str]:
+    """2.2.1 -> [2, 2.2, 2.2.1]; '' -> []"""
+    if not chat_id:
+        return []
+    parts = chat_id.split(".")
+    return [".".join(parts[:k]) for k in range(1, len(parts) + 1)]
+
+def clean_entry(entry) -> dict | None:
+    if not isinstance(entry, dict):
+        return None
+    user = entry.get("user") if isinstance(entry.get("user"), dict) else {}
+    clean = {"user": clean_turns([{**user, "role": "user"}])[0]}
+    clean["user"].pop("role")
+    answer = entry.get("assistant")
+    if isinstance(answer, dict):
+        clean["assistant"] = clean_turns([{**answer, "role": "assistant"}])[0]
+        clean["assistant"].pop("role")
+    context = clean_turns(entry.get("context"))
+    if context:
+        clean["context"] = context
+    if entry.get("created"):
+        clean["created"] = str(entry["created"])
+    return clean
+
+def empty_tree() -> dict:
+    return {"version": 2, "head": "", "nodes": {}}
+
+def clean_tree(data: dict) -> dict:
+    """Well formed exchanges only, in id order; an exchange whose ancestors are missing cannot be reached and is left out."""
+    raw = data.get("nodes") if isinstance(data.get("nodes"), dict) else {}
+    nodes = {}
+    for chat_id in sorted((k for k in raw if isinstance(k, str) and CHAT_ID_RE.fullmatch(k)), key=id_key):
+        entry = clean_entry(raw[chat_id])
+        if entry is not None and (not parent_id(chat_id) or parent_id(chat_id) in nodes):
+            nodes[chat_id] = entry
+    head = data.get("head") if data.get("head") in nodes else ""
+    return {"version": 2, "head": head, "nodes": nodes}
+
+def turns_to_tree(turns: list[dict]) -> dict:
+    """A linear chat (version 1) as a single chain 1, 1.1, 1.1.1 ...: each user turn with the answers after it.
+    The tree is marked 'legacy' (not saved): until it is rewritten, an empty chat_id continues from its head."""
+    exchanges = []
+    for turn in turns:
+        if turn["role"] == "user" or not exchanges:
+            user = {"text": turn["text"], "images": turn.get("images", [])} if turn["role"] == "user" else {"text": "", "images": []}
+            exchanges.append({"user": user})
+            if turn["role"] == "user":
+                continue
+        answer = {k: v for k, v in turn.items() if k != "role"}
+        if "assistant" in exchanges[-1]:      # consecutive answers (left by deleted turns): joined
+            previous = exchanges[-1]["assistant"]
+            answer = {**previous, **answer, "text": "\n\n".join(t for t in (previous["text"], answer["text"]) if t)}
+        exchanges[-1]["assistant"] = answer
+    tree, chat_id = empty_tree(), ""
+    for entry in exchanges:
+        chat_id = f"{chat_id}.1" if chat_id else "1"
+        tree["nodes"][chat_id] = entry
+    tree["head"] = chat_id
+    tree["legacy"] = True
+    return tree
+
+def load_tree(name: str) -> dict:
+    """The chat as a tree: empty when it does not exist yet, a single chain when it is a linear (version 1) chat."""
+    data = read_chat_file(name)
+    if data is None:
+        return empty_tree()
+    if is_tree(data):
+        return clean_tree(data)
+    return turns_to_tree(clean_turns(data.get("turns", []) if isinstance(data, dict) else data))
+
+def save_tree(name: str, tree: dict):
+    write_chat_file(name, {"version": 2, "head": tree.get("head", ""), "nodes": tree["nodes"]})
+
+def check_chat_id(tree: dict, name: str, chat_id: str):
+    if chat_id and chat_id not in tree["nodes"]:
+        raise ValueError(f"The chat '{name}' has no exchange '{chat_id}': use Pick to choose one, or New")
+
+def path_turns(tree: dict, chat_id: str) -> list[dict]:
+    """The linear conversation from the root down to chat_id (included), as stored turns."""
+    turns = []
+    for i in path_ids(chat_id):
+        entry = tree["nodes"][i]
+        turns.extend(dict(t) for t in entry.get("context", []))
+        turns.append({"role": "user", **entry["user"]})
+        if entry.get("assistant"):
+            turns.append({"role": "assistant", **entry["assistant"]})
+    return turns
+
+def next_child_id(tree: dict, parent: str) -> str:
+    siblings = [int(i.rpartition(".")[2]) for i in tree["nodes"] if parent_id(i) == parent]
+    n = max(siblings, default=0) + 1
+    return f"{parent}.{n}" if parent else str(n)
+
+def add_exchange(name: str, parent: str, entry: dict) -> str:
+    """Store a new exchange as the next child of parent ('' = a new root); returns its id."""
+    with tree_lock(name):
+        tree = load_tree(name)
+        check_chat_id(tree, name, parent)
+        chat_id = next_child_id(tree, parent)
+        tree["nodes"][chat_id] = clean_entry(entry)
+        save_tree(name, tree)
+        return chat_id
+
+def set_head(name: str, chat_id: str) -> dict:
+    with tree_lock(name):
+        tree = load_tree(name)
+        check_chat_id(tree, name, chat_id)
+        tree["head"] = chat_id
+        save_tree(name, tree)
+        return tree
+
+def effective_chat_id(tree: dict, chat_id: str) -> str:
+    """The exchange the next one follows: chat_id, or for a linear chat not yet rewritten as a tree, its last exchange."""
+    chat_id = (chat_id or "").strip()
+    return chat_id or (tree["head"] if tree.get("legacy") else "")
+
+def path_fingerprint(name: str, chat_id: str):
+    """Changes when the conversation leading to the exchange changes, not when other branches grow."""
+    name = (name or "").strip()
+    if not name:
+        return None
+    try:
+        tree = load_tree(name)
+        chat_id = effective_chat_id(tree, chat_id)
+        check_chat_id(tree, name, chat_id)
+    except ValueError:
+        return None
+    path = [tree["nodes"][i] for i in path_ids(chat_id)]
+    return f"{chat_id}:{hashlib.sha1(json.dumps(path, sort_keys=True).encode('utf-8')).hexdigest()}"
+
+def clip(text: str, size: int) -> str:
+    text = " ".join((text or "").split())
+    return text if len(text) <= size else text[:size - 1] + "…"
+
+def tree_summary(tree: dict) -> dict:
+    """What the Pick menu shows: every exchange with the start of its prompt and answer."""
+    children = {}
+    for i in tree["nodes"]:
+        children[parent_id(i)] = children.get(parent_id(i), 0) + 1
+    nodes = []
+    for chat_id, entry in tree["nodes"].items():
+        nodes.append({"id": chat_id, "user": clip(entry["user"]["text"], 120),
+                      "answer": clip((entry.get("assistant") or {}).get("text", ""), 120),
+                      "images": len(entry["user"].get("images", [])), "children": children.get(chat_id, 0),
+                      "created": entry.get("created", "")})
+    return {"head": tree["head"], "legacy": bool(tree.get("legacy")), "nodes": nodes}
 
 # ===== STREAMING REQUEST ==================================================================================================================
 
@@ -282,7 +465,8 @@ async def llm_chat_list(request):
 @PromptServer.instance.routes.get(f"/{API_PREFIX}/llm_chat/load")
 async def llm_chat_load(request):
     try:
-        return web.json_response({"turns": load_turns(request.query.get("name", ""))})
+        name = request.query.get("name", "")
+        return web.json_response({"turns": load_turns(name), "read_only": is_tree_chat(name)})
     except Exception as e:
         return error_response(e)
 
@@ -357,24 +541,22 @@ def messages_to_turns(messages: list, last_reasoning: str = "", model: str = "")
             turns[-1]["model"] = model
     return clean_turns(turns), skipped
 
-@PromptServer.instance.routes.post(f"/{API_PREFIX}/llm_chat/save_history")
-async def llm_chat_save_history(request):
-    """Save the history output of an OpenAIChat node's latest run as a chat: {workflow_id, node_id, name, overwrite}."""
-    data = await request.json()
-    name = data.get("name", "")
+@PromptServer.instance.routes.get(f"/{API_PREFIX}/llm_chat/tree")
+async def llm_chat_tree(request):
+    """The exchanges of a chat for the OpenAI Compatible Chat node's Pick menu (a linear chat as one chain)."""
     try:
-        last = LAST_HISTORY.get((str(data.get("workflow_id") or ""), str(data.get("node_id") or "")))
-        if last is None:
-            return error_response(RuntimeError("This node has no history yet: run the workflow first "
-                                               "(the history is kept in memory until ComfyUI restarts)"), 404)
-        path = chat_path(name)
-        if path.exists() and not data.get("overwrite"):
-            return web.json_response({"exists": True}, status=409)
-        if CHAT_LOCKS.get(name) and CHAT_LOCKS[name].locked():
-            return error_response(RuntimeError("An answer is still being generated for this chat"), 409)
-        turns, skipped = messages_to_turns(last["history"], last.get("reasoning", ""), last.get("model", ""))
-        save_turns(name, turns)
-        return web.json_response({"name": name, "turns": len(turns), "skipped_images": skipped, "turn_id": last.get("turn_id", "")})
+        tree = await asyncio.to_thread(load_tree, request.query.get("name", ""))
+        return web.json_response(tree_summary(tree))
+    except Exception as e:
+        return error_response(e)
+
+@PromptServer.instance.routes.post(f"/{API_PREFIX}/llm_chat/set_head")
+async def llm_chat_set_head(request):
+    """Record {name, chat_id} as the chat's saved exchange, where opening the chat starts from."""
+    data = await request.json()
+    try:
+        tree = await asyncio.to_thread(set_head, str(data.get("name") or ""), str(data.get("chat_id") or "").strip())
+        return web.json_response({"head": tree["head"]})
     except Exception as e:
         return error_response(e)
 
@@ -387,6 +569,8 @@ async def llm_chat_send(request):
     name = data.get("name", "")
     settings = data.get("settings") or {}
     try:
+        if is_tree_chat(name):
+            raise ValueError(TREE_READ_ONLY)
         turns = load_turns(name)
     except Exception as e:
         return error_response(e)

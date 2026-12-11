@@ -8,10 +8,12 @@ so it accepts the *name* of a key instead of the key itself. The name is looked 
 `tokens:` section of the node pack's config.yaml, then in the environment variables; only when
 neither knows it is the text sent as the key itself.
 
-chat_name ties the node to a saved chat (input/ntx_llm_chats, shared with the LLM Chat node). While no
-such chat is saved, the prompt follows the 'history' input; the Save button stores the resulting
-conversation, and from then on the saved chat is the context and 'history' is ignored.
-The images and videos of a saved chat always sit in its first message: at every run they are replaced by
+chat_name ties the node to a chat file (input/ntx_llm_chats, shared with the LLM Chat node), kept as a tree of
+exchanges (see llm_chat.py, TREE CHATS). Every run records its prompt and answer there, as a new child of the exchange
+named by chat_id; an empty chat_id makes a new root, whose context is the 'history' input. The Save button sets
+chat_id to the exchange just rolled, so the next run continues from it; Pick sets it to any recorded exchange.
+With an empty chat_name nothing is recorded and the node only follows its 'history' input.
+The images and videos of a chat always sit in the message of its root exchange: at every run they are replaced by
 the ones currently connected (none connected = none sent), so adding a third image to the inputs makes it
 'Reference image 3' of the whole chat. Keeping them coherent with the conversation is up to the user.
 """
@@ -24,7 +26,8 @@ import re
 import urllib.error
 import urllib.parse
 import urllib.request
-import uuid
+
+from datetime import datetime
 
 import numpy as np
 from PIL import Image
@@ -259,22 +262,6 @@ def fill_parameters(text: str, parameters) -> str:
         text = text.replace("{" + str(key) + "}", "" if value is None else str(value))
     return text
 
-# ===== LAST HISTORY OF EACH NODE ==========================================================================================================
-
-# The history output of each OpenAIChat node's latest run, for its 'Save' button (see llm_chat.py, route
-# llm_chat/save_history). Kept in memory only: keyed by (workflow id, node id), as the frontend knows both.
-LAST_HISTORY: dict[tuple[str, str], dict] = {}
-
-def remember_history(extra_pnginfo, unique_id, history: list, reasoning: str, model: str) -> str:
-    """Keep the run's history for 'Save'; returns the run's turn id, which the node reports to the frontend
-    (its Save button shows '*' while the latest turn id differs from the one last saved)."""
-    workflow = (extra_pnginfo or {}).get("workflow") if isinstance(extra_pnginfo, dict) else None
-    workflow_id = str((workflow or {}).get("id") or "")
-    turn_id = uuid.uuid4().hex
-    if unique_id is not None:
-        LAST_HISTORY[(workflow_id, str(unique_id))] = {"history": history, "reasoning": reasoning, "model": model, "turn_id": turn_id}
-    return turn_id
-
 # ===== NODES ==============================================================================================================================
 
 class OpenAIChat(io.ComfyNode):
@@ -286,7 +273,6 @@ class OpenAIChat(io.ComfyNode):
             description="Send a prompt (and optional images and videos) to any server exposing the OpenAI v1 chat completions API. "
                         "Chain several nodes through 'history' for a multi-turn conversation.",
             category=f"{ADDON_CATEGORY}/llm",
-            hidden=[io.Hidden.unique_id, io.Hidden.extra_pnginfo],
             inputs=[
                 DICT_TYPE.Input("parameters", optional=True,
                     tooltip="Values for {tags} in the system prompt and the prompt: each key replaces {key} with its value, "
@@ -321,9 +307,8 @@ class OpenAIChat(io.ComfyNode):
                             "{\"max_completion_tokens\": 2000, \"max_tokens\": null}. A null value removes the key."),
                 # shown under the 'List models' button (moved there by web/js/llm_openai.js)
                 io.String.Input("chat_name", default="", optional=True,
-                    tooltip="A saved chat (see the New / Load / Save buttons). When it exists, its conversation is the context of "
-                            "this prompt and 'history' is ignored; the connected images and videos replace the ones of its first "
-                            "message (none connected = none sent). Empty or not saved yet = use the 'history' input."),
+                    tooltip="The chat file every run is recorded in (see the New / Load / Save / Pick buttons). "
+                            "Empty = nothing is recorded and only the 'history' input is the context."),
                 io.Autogrow.Input("images", template=io.Autogrow.TemplatePrefix(
                     io.Image.Input("image", optional=True,
                         tooltip="An image or a batch of images; every image is sent on its own, at its own size. Needs a vision model."),
@@ -340,6 +325,11 @@ class OpenAIChat(io.ComfyNode):
                                 "its timestamp, under the label 'Reference video k'; images are then labelled 'Reference image i'."),
                     prefix="video", min=1, max=8,
                 )),
+                # the last widget, so the positional values of older workflows still line up
+                io.String.Input("chat_id", default="", optional=True,
+                    tooltip="The exchange of the chat this run continues from (e.g. 2.2: the conversation 2 -> 2.2); the run is "
+                            "recorded as its next child (2.2.1, 2.2.2 ...). Empty = a new root, after the 'history' input. "
+                            "Set by Save (the exchange just rolled) and Pick."),
             ],
             outputs=[
                 io.String.Output("text"),
@@ -353,27 +343,43 @@ class OpenAIChat(io.ComfyNode):
         )
 
     @classmethod
-    def fingerprint_inputs(cls, chat_name="", **kwargs):
-        # a saved chat is read at run time: run again when its file changes (e.g. after 'Save')
-        from .llm_chat import chat_path
-        try:
-            stat = chat_path(chat_name).stat()
-            return (stat.st_mtime_ns, stat.st_size)
-        except (OSError, ValueError):
-            return None
+    def fingerprint_inputs(cls, chat_name="", chat_id="", **kwargs):
+        # the conversation is read from the chat file at run time: run again when the path to chat_id changes. Every run
+        # adds an exchange to the file, so its modification time would make every queue roll again
+        from .llm_chat import path_fingerprint
+        return path_fingerprint(chat_name, chat_id)
 
     @classmethod
     def execute(cls, base_url, api_key, model, system_prompt, prompt, temperature, max_tokens, seed,
                 split_thinking, max_image_size, image_format, timeout, extra_body,
                 chat_name="", images: io.Autogrow.Type = None, videos: io.Autogrow.Type = None,
-                video_fps=24.0, parsed_fps=1.0, history=None, parameters=None) -> io.NodeOutput:
-        from .llm_chat import load_chat_history, merge_same_role   # llm_chat imports this module: imported late
+                video_fps=24.0, parsed_fps=1.0, history=None, parameters=None, chat_id="") -> io.NodeOutput:
+        # llm_chat imports this module: imported late
+        from .llm_chat import (add_exchange, chat_path, check_chat_id, effective_chat_id, load_tree, merge_same_role,
+                               messages_to_turns, path_turns, save_data_url_image, turns_to_messages)
         url = normalize_base_url(base_url) + "/chat/completions"
         key = resolve_api_key(api_key)
 
-        # first run: the history input; once the chat is saved, its conversation replaces it
-        saved = load_chat_history(chat_name, max_image_size, image_format, drop_first_images=True)
-        past = saved if saved is not None else list(history or [])
+        # the context: the conversation down to chat_id in the chat file, or the history input for a new root
+        chat_name = (chat_name or "").strip()
+        parent = ""
+        if chat_name:
+            chat_path(chat_name)                           # an invalid name fails here, before the request
+            tree = load_tree(chat_name)
+            parent = effective_chat_id(tree, chat_id)
+            check_chat_id(tree, chat_name, parent)
+        elif (chat_id or "").strip():
+            raise ValueError("chat_id is set but chat_name is empty")
+        if parent:
+            # the root exchange's context (from the history input when it was rolled), then the rest of the path, whose
+            # first message is the root's own: its media are replaced by the current inputs below, so not read from disk
+            root = tree["nodes"][parent.split(".")[0]]
+            context = turns_to_messages(root.get("context", []), max_image_size, image_format)
+            turns = path_turns(tree, parent)[len(root.get("context", [])):]
+            turns[0] = {**turns[0], "images": []}
+            past = turns_to_messages(turns, max_image_size, image_format)
+        else:
+            context, past = [], list(history or [])
 
         image_list = split_images(images or {})
         video_list = split_videos(videos or {})
@@ -381,12 +387,10 @@ class OpenAIChat(io.ComfyNode):
         prompt = fill_parameters(prompt, parameters)
         media = labelled_media(image_list, video_list, video_fps, parsed_fps,
                                lambda img: image_to_data_url(img, max_image_size, image_format))
-        # a saved chat's media always sit in its first message, rebuilt from the current inputs at every run
+        # a chat's media always sit in the message of its root exchange, rebuilt from the current inputs at every run
         # (none connected = none sent); the new message carries only the prompt
-        first = next((i for i, m in enumerate(past) if m.get("role") == "user"), None) if saved is not None else None
-        if first is not None:
-            past = list(past)
-            past[first] = replace_media(past[first], media)
+        if parent:
+            past = [*context, replace_media(past[0], media), *past[1:]]
             turn = user_message(prompt, [])
         else:
             turn = user_message(prompt, media)
@@ -395,7 +399,7 @@ class OpenAIChat(io.ComfyNode):
         sizes = [tuple(img.shape[:2]) for img in image_list]
         frames = [f"{len(sample_video(v, video_fps, parsed_fps))}/{v.shape[0]}" for v in video_list]
         logger.info(f"OpenAIChat: {url} model={body.get('model', '<server default>')} "
-                    f"history={len(past)}{f' (chat {chat_name!r})' if saved is not None else ''} "
+                    f"history={len(past)}{f' (chat {chat_name!r} at {parent!r})' if parent else ''} "
                     f"images={sizes}{f' video frames={frames}' if frames else ''} key={'yes' if key else 'no'}")
         result = http_json("POST", url, key, body, timeout)
 
@@ -412,10 +416,33 @@ class OpenAIChat(io.ComfyNode):
 
         # the answer goes back without its reasoning: models expect earlier turns as plain answers
         new_history = [*merge_same_role([*past, turn]), {"role": "assistant", "content": text}]
-        turn_id = remember_history(cls.hidden.extra_pnginfo, cls.hidden.unique_id, new_history, reasoning, body.get("model", ""))
-        # a cached run re-sends this same id, so only a real new turn marks the chat as unsaved
+
+        # record the exchange as the next child of parent (or a new root): the frontend's Save then makes it chat_id
+        ui = {}
+        if chat_name:
+            entry = {"user": {"text": prompt, "images": []}, "created": datetime.now().isoformat(timespec="seconds"),
+                     "assistant": {"text": text, "reasoning": reasoning, "model": result.get("model") or body.get("model", "")}}
+            if choices[0].get("finish_reason") == "length":
+                entry["assistant"]["stopped"] = True
+            if not parent:
+                # a root keeps its media (shown by the LLM Chat panel; at run time the inputs replace them) and the
+                # conversation that came from the history input before it
+                for label, data_url in media:
+                    ref = save_data_url_image(data_url)
+                    if ref:
+                        if label:
+                            ref["label"] = label
+                        entry["user"]["images"].append(ref)
+                if history:
+                    entry["context"], skipped = messages_to_turns(history)
+                    if skipped:
+                        logger.warning(f"OpenAIChat: {skipped} image(s) of the history input given by URL were not recorded")
+            new_id = add_exchange(chat_name, parent, entry)
+            logger.info(f"OpenAIChat: recorded as exchange {new_id} of chat {chat_name!r}")
+            # a cached run re-sends this same id, so only a real new exchange marks the node as unsaved
+            ui = {"ntx_turn": [{"chat": chat_name, "id": new_id, "parent": parent}]}
         return io.NodeOutput(text, reasoning, json.dumps(result, indent=2, ensure_ascii=False), new_history, system_prompt, prompt,
-                             ui={"ntx_turn": [turn_id]})
+                             ui=ui)
 
 # ===== API ROUTES =========================================================================================================================
 

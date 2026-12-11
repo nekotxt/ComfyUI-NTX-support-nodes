@@ -95,41 +95,86 @@ export async function pickChat(event, onPick) {
     });
 }
 
-async function confirmDialog(title, message) {
-    const dialog = app.extensionManager?.dialog;
-    if (dialog?.confirm) return !!(await dialog.confirm({ title, message }));
-    return window.confirm(message);
+// ----- tree chats of the OpenAI Compatible Chat node ---------------------------------------------------------------
+
+async function fetchJson(url, options) {
+    const response = await api.fetchApi(url, options);
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok || data.error) throw new Error(data.error ?? `HTTP ${response.status}`);
+    return data;
 }
 
-/** Save the history output of the node's latest run under chat_name (a new name when empty).
- *  Returns the saved run's turn id, or null when nothing was saved. */
-async function saveHistory(node, nameWidget) {
-    let name = String(nameWidget.value ?? "").trim();
-    if (!name) {
-        name = await uniqueChatName();
-        setWidgetValue(node, nameWidget, name);
-    }
-    const post = (overwrite) => api.fetchApi(`/${API_PREFIX}/llm_chat/save_history`, {
+/** The exchanges of a chat: {head, legacy, nodes: [{id, user, answer, images, children, created}]} */
+function fetchTree(name) {
+    return fetchJson(`/${API_PREFIX}/llm_chat/tree?name=${encodeURIComponent(name)}`);
+}
+
+function postHead(name, chatId) {
+    return fetchJson(`/${API_PREFIX}/llm_chat/set_head`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ workflow_id: app.rootGraph?.id ?? "", node_id: String(node.id), name, overwrite }),
+        body: JSON.stringify({ name, chat_id: chatId }),
     });
-    try {
-        let response = await post(false);
-        let data = await response.json().catch(() => ({}));
-        if (response.status === 409 && data.exists) {
-            if (!(await confirmDialog("Save chat", `A chat named "${name}" already exists. Replace it?`))) return null;
-            response = await post(true);
-            data = await response.json().catch(() => ({}));
+}
+
+/** A popup listing every exchange of the chat as an indented tree; onPick(id) gets the chosen one ("" = a new root) */
+function showPickPopup(event, name, tree, currentId, onPick) {
+    document.querySelector(".ntx-oai-pick")?.remove();
+    const popup = document.createElement("div");
+    popup.className = "ntx-oai-pick";
+    const close = () => {
+        popup.remove();
+        document.removeEventListener("pointerdown", outside, true);
+        document.removeEventListener("keydown", escape, true);
+    };
+    const outside = (e) => { if (!popup.contains(e.target)) close(); };
+    const escape = (e) => { if (e.key === "Escape") { e.stopPropagation(); close(); } };
+
+    const head = document.createElement("div");
+    head.className = "ntx-oai-pick-head";
+    head.textContent = `${name}: the next run continues from the exchange you pick`;
+    popup.append(head);
+
+    const row = (id, depth, title, subtitle, tooltip) => {
+        const r = document.createElement("div");
+        r.className = "ntx-oai-pick-row" + (id === currentId ? " current" : "");
+        r.style.paddingLeft = `${6 + depth * 14}px`;
+        const t = document.createElement("div");
+        t.className = "ntx-oai-pick-title";
+        t.textContent = title;
+        r.append(t);
+        if (subtitle) {
+            const s = document.createElement("div");
+            s.className = "ntx-oai-pick-sub";
+            s.textContent = subtitle;
+            r.append(s);
         }
-        if (!response.ok || data.error) throw new Error(data.error ?? `HTTP ${response.status}`);
-        const lost = data.skipped_images ? ` (${data.skipped_images} image(s) given by URL were not kept)` : "";
-        toast("success", "Chat saved", `${data.turns} message(s) saved as "${name}"${lost}`);
-        return data.turn_id ?? "";
-    } catch (e) {
-        toast("error", "Save chat failed", String(e.message ?? e));
-        return null;
+        r.title = tooltip;
+        r.onclick = () => { close(); onPick(id); };
+        popup.append(r);
+    };
+    row("", 0, "New root", "start over: the next run has only the history input before it",
+        "Clear chat_id: the next run starts a new branch from the beginning");
+    for (const n of tree.nodes) {
+        const marks = [n.id === currentId ? "current" : "", n.id === tree.head ? "saved" : "",
+                       n.images ? `${n.images} image(s)` : "", n.children ? `${n.children} repl${n.children === 1 ? "y" : "ies"}` : ""]
+            .filter(Boolean).join(", ");
+        row(n.id, n.id.split(".").length - 1, `${n.id}  ${n.user || "(no text)"}`, `→ ${n.answer || "(no answer)"}`,
+            `${n.id}${marks ? ` (${marks})` : ""}${n.created ? `\n${n.created}` : ""}\n\nYou: ${n.user}\n\nAnswer: ${n.answer}`);
     }
+
+    popup.addEventListener("wheel", (e) => e.stopPropagation(), { passive: true });
+    document.body.append(popup);
+    const rect = popup.getBoundingClientRect();
+    const x = Math.min(event?.clientX ?? 100, window.innerWidth - rect.width - 8);
+    const y = Math.min(event?.clientY ?? 100, window.innerHeight - rect.height - 8);
+    popup.style.left = `${Math.max(8, x)}px`;
+    popup.style.top = `${Math.max(8, y)}px`;
+    popup.querySelector(".current")?.scrollIntoView({ block: "nearest" });
+    setTimeout(() => {
+        document.addEventListener("pointerdown", outside, true);
+        document.addEventListener("keydown", escape, true);
+    }, 0);
 }
 
 function setWidgetValue(node, widget, value) {
@@ -155,6 +200,31 @@ app.registerExtension({
         if (!nameWidget) return;
         node.widgets.splice(node.widgets.indexOf(nameWidget), 1);
         node.widgets.splice(node.widgets.indexOf(button) + 1, 0, nameWidget);
+        const idWidget = node.widgets.find((w) => w.name === "chat_id");
+        const chatName = () => String(nameWidget.value ?? "").trim();
+        const chatId = () => String(idWidget?.value ?? "").trim();
+
+        // The exchange the latest run recorded (reported by the node as ui.ntx_turn), kept in the node's properties
+        // so the 'Save *' mark survives reloads. Save makes it chat_id, the exchange the next run continues from
+        const lastTurn = () => {
+            const p = node.properties ?? {};
+            return p.ntx_last_turn && p.ntx_last_chat === chatName() ? String(p.ntx_last_turn) : "";
+        };
+        const setLastTurn = (chat, id) => {
+            node.properties ??= {};
+            node.properties.ntx_last_chat = chat;
+            node.properties.ntx_last_turn = id;
+            refreshSave();
+        };
+        // chat_id follows: the saved exchange of the chat (its head; for a linear chat, its last message)
+        const openChat = async (name) => {
+            setWidgetValue(node, nameWidget, name);
+            setLastTurn("", "");
+            if (!idWidget) return;
+            let head = "";
+            try { head = (await fetchTree(name)).head ?? ""; } catch (e) { toast("error", "Chat", String(e.message ?? e)); }
+            setWidgetValue(node, idWidget, head);
+        };
 
         // a workflow saved while an old frontend-only chat_name widget had a serialization bug holds null:
         // a null text value breaks other extensions' prompt building (e.g. Custom-Scripts' presetText)
@@ -162,6 +232,18 @@ app.registerExtension({
         node.onConfigure = function () {
             const r = onConfigure?.apply(this, arguments);
             if (nameWidget.value == null) nameWidget.value = "";
+            if (this.properties) {
+                // the uuids of the linear chats that came before: meaningless now
+                delete this.properties.ntx_saved_turn;
+                if (!this.properties.ntx_last_chat) delete this.properties.ntx_last_turn;
+            }
+            // a workflow from before tree chats continued its linear chat: keep doing so from its last message
+            if (idWidget && chatName() && !chatId()) {
+                const name = chatName();
+                fetchTree(name).then((tree) => {
+                    if (tree.legacy && tree.head && chatName() === name && !chatId()) setWidgetValue(node, idWidget, tree.head);
+                }).catch(() => {});
+            }
             refreshSave();                                   // defined below; configure runs after nodeCreated
             return r;
         };
@@ -170,16 +252,50 @@ app.registerExtension({
         const row = document.createElement("div");
         row.className = "ntx-oai-chat-buttons";
         const actions = {
-            New: ["Give this node a new, unused chat name",
-                async () => setWidgetValue(node, nameWidget, await uniqueChatName([nameWidget.value]))],
-            Load: ["Pick one of the saved chats", (e) => pickChat(e, (name) => setWidgetValue(node, nameWidget, name))],
-            Save: ["Save this node's history (from its latest run) as the chat named in chat_name. "
-                   + "'Save *' = the latest run added a turn that is not saved yet", async () => {
-                const turnId = await saveHistory(node, nameWidget);
-                if (turnId == null) return;
-                node.properties ??= {};
-                node.properties.ntx_saved_turn = turnId || node.properties.ntx_last_turn || "";
-                refreshSave();
+            New: ["Give this node a new, unused chat name (the next run starts it)",
+                async () => {
+                    setWidgetValue(node, nameWidget, await uniqueChatName([nameWidget.value]));
+                    if (idWidget) setWidgetValue(node, idWidget, "");
+                    setLastTurn("", "");
+                }],
+            Load: ["Pick one of the saved chats: the next run continues from its saved exchange",
+                (e) => pickChat(e, (name) => openChat(name))],
+            Save: ["Keep the exchange the latest run recorded: the next run continues from it (chat_id). "
+                   + "'Save *' = the latest run recorded an exchange that is not kept yet", async () => {
+                const name = chatName(), last = lastTurn();
+                if (!name) {
+                    toast("info", "Save", "Nothing is recorded without a chat name: press New, then run the node.");
+                    return;
+                }
+                if (!last || last === chatId()) {
+                    toast("info", "Save", "Nothing new to save: run the node first.");
+                    return;
+                }
+                try {
+                    await postHead(name, last);
+                    if (idWidget) setWidgetValue(node, idWidget, last);
+                    refreshSave();
+                    toast("success", "Chat saved", `Exchange ${last} of "${name}": the next run continues from it`);
+                } catch (e) {
+                    toast("error", "Save chat failed", String(e.message ?? e));
+                }
+            }],
+            Pick: ["Choose the exchange of this chat the next run continues from", async (e) => {
+                const name = chatName();
+                if (!name) {
+                    toast("info", "Pick", "No chat name: press New or Load first.");
+                    return;
+                }
+                let tree;
+                try { tree = await fetchTree(name); } catch (err) { toast("error", "Pick", String(err.message ?? err)); return; }
+                if (!tree.nodes?.length) {
+                    toast("info", "Pick", `The chat "${name}" has no exchanges yet: run the node first.`);
+                    return;
+                }
+                showPickPopup(e, name, tree, chatId(), (id) => {
+                    if (idWidget) setWidgetValue(node, idWidget, id);
+                    setLastTurn(name, id);                  // nothing new to save until the next run
+                });
             }],
         };
         const buttons = {};
@@ -193,21 +309,19 @@ app.registerExtension({
             buttons[label] = b;
         }
 
-        // 'Save *' while the latest run's turn (reported by the node as ui.ntx_turn) is not the one last saved.
-        // Both ids are kept in the node's properties, so the mark survives reloads; a cached run re-sends the same id
+        // 'Save *' while the latest run's exchange is not chat_id
         const refreshSave = () => {
-            const last = node.properties?.ntx_last_turn;
-            const dirty = !!last && last !== node.properties?.ntx_saved_turn;
-            buttons.Save.textContent = dirty ? "Save *" : "Save";
+            const last = lastTurn();
+            buttons.Save.textContent = last && last !== chatId() ? "Save *" : "Save";
         };
         const onExecuted = node.onExecuted;
         node.onExecuted = function (output) {
             const r = onExecuted?.apply(this, arguments);
-            const turnId = output?.ntx_turn?.[0];
-            if (turnId) {
-                this.properties ??= {};
-                this.properties.ntx_last_turn = turnId;
-                refreshSave();
+            const turn = output?.ntx_turn?.[0];
+            if (turn?.id) {
+                // a run with an empty chat_id on a linear chat continued from its last message: show where
+                if (idWidget && !chatId() && turn.parent && turn.chat === chatName()) setWidgetValue(node, idWidget, turn.parent);
+                setLastTurn(turn.chat, turn.id);
             }
             return r;
         };
@@ -217,10 +331,35 @@ app.registerExtension({
             getMinHeight: () => BUTTONS_HEIGHT, getMaxHeight: () => BUTTONS_HEIGHT,
         });
         rowWidget.serialize = false;
+        if (idWidget) {
+            // a chat name typed by hand: chat_id follows that chat's saved exchange, not the previous chat's
+            const nameCallback = nameWidget.callback;
+            let timer;
+            nameWidget.callback = function (...args) {
+                const r = nameCallback?.apply(this, args);
+                clearTimeout(timer);
+                const name = chatName();
+                timer = setTimeout(async () => {
+                    if (chatName() !== name) return;
+                    let head = "";
+                    if (name) { try { head = (await fetchTree(name)).head ?? ""; } catch { /* an invalid name fails at run time */ } }
+                    if (chatName() === name && chatId() !== head) setWidgetValue(node, idWidget, head);
+                    refreshSave();
+                }, 400);
+                return r;
+            };
 
-        // the video settings came after chat_name: kept after it (below the buttons), so the saved order of older
-        // workflows' widget values (..., extra_body, chat_name) still matches
-        for (const name of ["video_fps", "parsed_fps"]) {
+            const callback = idWidget.callback;
+            idWidget.callback = function (...args) {
+                const r = callback?.apply(this, args);
+                refreshSave();
+                return r;
+            };
+        }
+
+        // the video settings came after chat_name, and chat_id after them: kept in that order (below the buttons),
+        // so the positional widget values of older workflows (..., extra_body, chat_name, video_fps, parsed_fps) still match
+        for (const name of ["video_fps", "parsed_fps", "chat_id"]) {
             const w = node.widgets.find((w) => w.name === name);
             if (!w) continue;
             node.widgets.splice(node.widgets.indexOf(w), 1);
@@ -237,6 +376,15 @@ const CSS = `
 .ntx-oai-chat-buttons button { flex:1; min-width:0; border:1px solid var(--border-color, #3a4150); border-radius:6px;
     background:var(--comfy-input-bg, #1e232c); color:var(--input-text, #c8cfda); font-size:12px; cursor:pointer; }
 .ntx-oai-chat-buttons button:hover { filter:brightness(1.3); }
+.ntx-oai-pick { position:fixed; z-index:10000; width:560px; max-width:90vw; max-height:60vh; overflow-y:auto;
+    background:var(--comfy-menu-bg, #202020); color:var(--input-text, #c8cfda); border:1px solid var(--border-color, #3a4150);
+    border-radius:6px; box-shadow:0 4px 16px #0008; font-size:12px; font-family:sans-serif; padding:4px 0; }
+.ntx-oai-pick-head { padding:4px 8px 6px; opacity:.6; font-size:11px; border-bottom:1px solid var(--border-color, #3a4150); }
+.ntx-oai-pick-row { padding:3px 8px; cursor:pointer; border-left:3px solid transparent; }
+.ntx-oai-pick-row:hover { background:rgba(255,255,255,.08); }
+.ntx-oai-pick-row.current { border-left-color:#6af; background:rgba(80,140,255,.15); }
+.ntx-oai-pick-title, .ntx-oai-pick-sub { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.ntx-oai-pick-sub { opacity:.6; font-size:11px; }
 `;
 let cssInjected = false;
 function injectCss() {
