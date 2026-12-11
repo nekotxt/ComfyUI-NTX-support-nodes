@@ -165,6 +165,28 @@ Right-click menu option on the empty canvas:
 The entry heads the **NTX-support-nodes** section of the canvas menu, right below the section
 title. Adding a node this way is undoable like any other edit (**Ctrl+Z**).
 
+### Workflow tools
+
+Workflow-wide fixes, applied to every node of the open workflow, including the nodes inside
+subgraphs.
+
+Right-click menu options on the empty canvas:
+
+- **Fix path separators for this OS** — rewrites file references to the path separator of
+  the OS the ComfyUI **server** runs on (`\` on Windows, `/` on Linux/macOS). This lets a
+  workflow saved on one system load its models on the other. The OS is read from the server,
+  not the browser, so it also works from a remote browser. What gets rewritten:
+  - dropdown widgets (checkpoint, LoRA, VAE, image pickers…): the value is switched only when it
+    is not in the dropdown's list and the flipped form is. A value found in neither form is
+    left alone and listed in the browser console;
+  - text values holding a model file path (`.safetensors`, `.sft`, `.ckpt`, `.pt`, `.pth`,
+    `.bin`, `.gguf`, `.onnx`, `.pkl`), including the LoRA lists of **LoraStack** /
+    **LoraStackAdvanced** and rgthree's **Power Lora Loader**. URLs are never changed.
+- **Unpin all** — unpins every pinned node and group.
+
+Each command is one undoable step (**Ctrl+Z**) and ends with a toast giving the number of
+changes.
+
 ### Change output to UE broadcast
 
 Turns the outputs of a node into **Anything Everywhere** broadcasts (from the
@@ -3338,7 +3360,7 @@ With an empty `chat_name` nothing is recorded and the node only follows its `his
 | `timeout` | INT | Seconds to wait for the answer, `5` to `3600`, default `300`. |
 | `extra_body` | STRING (multiline) | A JSON object merged into the request, overriding the fields above. A `null` value removes a field. Empty = nothing added. |
 | `chat_name` | STRING (optional) | The chat file every run is recorded in (see *Chats with branches*). Empty = nothing recorded; only `history` is the context. |
-| `chat_id` | STRING (optional) | The exchange the next run continues from, e.g. `2.2`. Empty = a new root. Set by **Save** and **Pick**; shown as the last widget of the node. |
+| `chat_id` | STRING (optional) | The exchange the next run continues from, e.g. `2.2`. Empty = a new root. Set by **Save** and **Pick**. The widget is hidden, so it cannot be changed by hand: its value is shown on the **Pick** button. |
 
 ### Outputs
 
@@ -3354,14 +3376,18 @@ With an empty `chat_name` nothing is recorded and the node only follows its `his
   its `/models` list and shows the model ids in a menu; picking one fills the `model` widget. When
   the server cannot be reached or rejects the key, a notification shows its error message.
 - **New** — gives the node a new, unused chat name and clears `chat_id`: the next run starts the chat.
+  When the current chat already has recorded exchanges, it asks for confirmation first; those exchanges
+  stay in their file, and **Load** reopens them.
 - **Load** — picks one of the saved chats; `chat_id` becomes its saved exchange (for an old linear
   chat, its last message).
 - **Save** — sets `chat_id` to the exchange the latest run recorded, so the next run replies to it,
   and marks it as the chat's saved exchange. It reads **Save \*** while the latest run recorded an
   exchange that is not `chat_id` yet.
-- **Pick** — lists every exchange of the chat as an indented tree, each with the start of its prompt
-  and answer (hover for more), the current one highlighted. Clicking one makes it `chat_id`; **New
-  root** clears it.
+- **Pick** — on its own row under `chat_name`, showing the current `chat_id` (**Pick: 2.2**, or **Pick:
+  new root** when empty). A long id is cut at its start, so its last levels stay visible; hover for
+  the whole id. Clicking lists every exchange of the chat as an indented tree, each with the start of
+  its prompt and answer (hover for more), the current one highlighted. Clicking one makes it
+  `chat_id`; **New root** clears it.
 - Typing another chat name moves `chat_id` to that chat's saved exchange.
 
 ### Example

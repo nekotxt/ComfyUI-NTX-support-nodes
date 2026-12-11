@@ -177,6 +177,13 @@ function showPickPopup(event, name, tree, currentId, onPick) {
     }, 0);
 }
 
+// ask the user to confirm, through the frontend's dialog when it is there
+async function confirmDialog(title, message) {
+    const dialog = app.extensionManager?.dialog;
+    if (typeof dialog?.confirm === "function") return (await dialog.confirm({ title, message, type: "default" })) === true;
+    return window.confirm(`${title}\n\n${message}`);
+}
+
 function setWidgetValue(node, widget, value) {
     widget.value = value;
     widget.callback?.(value);
@@ -249,14 +256,36 @@ app.registerExtension({
         };
 
         injectCss();
+        // two rows under chat_name: Pick, which shows chat_id (the widget itself is hidden, so it is never typed by
+        // hand), then New / Load / Save
+        const panel = document.createElement("div");
+        panel.className = "ntx-oai-chat-panel";
+        const pickRow = document.createElement("div");
         const row = document.createElement("div");
-        row.className = "ntx-oai-chat-buttons";
+        pickRow.className = row.className = "ntx-oai-chat-buttons";
+        panel.append(pickRow, row);
+        let newPending = false;
         const actions = {
             New: ["Give this node a new, unused chat name (the next run starts it)",
                 async () => {
-                    setWidgetValue(node, nameWidget, await uniqueChatName([nameWidget.value]));
-                    if (idWidget) setWidgetValue(node, idWidget, "");
-                    setLastTurn("", "");
+                    // the current chat has exchanges on disk: the next run would no longer continue from any of them
+                    if (newPending) return;                  // its dialog is already open
+                    newPending = true;
+                    try {
+                        const name = chatName();
+                        if (name) {
+                            let count = 0;
+                            try { count = (await fetchTree(name)).nodes?.length ?? 0; } catch { /* no readable chat: nothing to lose */ }
+                            if (count && !(await confirmDialog("New chat",
+                                `The next run will start a new chat from scratch, without any of the ${count} exchange(s) of "${name}". `
+                                + `They stay saved in its file: Load reopens them. Start a new chat?`))) return;
+                        }
+                        setWidgetValue(node, nameWidget, await uniqueChatName([nameWidget.value]));
+                        if (idWidget) setWidgetValue(node, idWidget, "");
+                        setLastTurn("", "");
+                    } finally {
+                        newPending = false;
+                    }
                 }],
             Load: ["Pick one of the saved chats: the next run continues from its saved exchange",
                 (e) => pickChat(e, (name) => openChat(name))],
@@ -305,14 +334,25 @@ app.registerExtension({
             b.textContent = label;
             b.title = title;
             b.onclick = (e) => { e.stopPropagation(); action(e); };
-            row.append(b);
+            (label === "Pick" ? pickRow : row).append(b);
             buttons[label] = b;
         }
+        const pickLabel = document.createElement("span");
+        pickLabel.className = "ntx-oai-pick-label";
+        const pickId = document.createElement("span");
+        pickId.className = "ntx-oai-pick-id";
+        buttons.Pick.classList.add("ntx-oai-pick-button");
+        buttons.Pick.replaceChildren(pickLabel, pickId);
+        const pickTitle = buttons.Pick.title;
 
-        // 'Save *' while the latest run's exchange is not chat_id
+        // Pick shows chat_id; 'Save *' while the latest run's exchange is not chat_id
         const refreshSave = () => {
-            const last = lastTurn();
-            buttons.Save.textContent = last && last !== chatId() ? "Save *" : "Save";
+            const last = lastTurn(), id = chatId();
+            buttons.Save.textContent = last && last !== id ? "Save *" : "Save";
+            pickLabel.textContent = id ? "Pick:" : "Pick: new root";
+            // a long id is cut at its start (see the CSS): its end tells the branches apart. The marks keep it left to right
+            pickId.textContent = id ? `\u200E${id}\u200E` : "";
+            buttons.Pick.title = `${id ? `Current exchange: ${id}` : "No current exchange: the next run starts a new root"}\n${pickTitle}`;
         };
         const onExecuted = node.onExecuted;
         node.onExecuted = function (output) {
@@ -325,7 +365,7 @@ app.registerExtension({
             }
             return r;
         };
-        const rowWidget = node.addDOMWidget("chat_buttons", "NTX_CHAT_BUTTONS", row, {
+        const rowWidget = node.addDOMWidget("chat_buttons", "NTX_CHAT_BUTTONS", panel, {
             serialize: false, hideOnZoom: false, margin: 4,
             getValue: () => "", setValue: () => {},
             getMinHeight: () => BUTTONS_HEIGHT, getMaxHeight: () => BUTTONS_HEIGHT,
@@ -349,6 +389,7 @@ app.registerExtension({
                 return r;
             };
 
+            idWidget.hidden = true;                          // shown on the Pick button; not saved, so set at every creation
             const callback = idWidget.callback;
             idWidget.callback = function (...args) {
                 const r = callback?.apply(this, args);
@@ -366,16 +407,22 @@ app.registerExtension({
             node.widgets.push(w);
         }
 
+        refreshSave();                                       // a new node has no configure step to fill the Pick label
         node.setSize([node.size[0], Math.max(node.size[1], node.computeSize()[1])]);
     },
 });
 
-const BUTTONS_HEIGHT = 24;
+const BUTTONS_HEIGHT = 52;                            // two rows of 24 px, 4 px apart
 const CSS = `
-.ntx-oai-chat-buttons { display:flex; gap:4px; width:100%; height:100%; box-sizing:border-box; }
+.ntx-oai-chat-panel { display:flex; flex-direction:column; gap:4px; width:100%; height:100%; box-sizing:border-box; }
+.ntx-oai-chat-buttons { display:flex; gap:4px; width:100%; flex:1; min-height:0; box-sizing:border-box; }
 .ntx-oai-chat-buttons button { flex:1; min-width:0; border:1px solid var(--border-color, #3a4150); border-radius:6px;
     background:var(--comfy-input-bg, #1e232c); color:var(--input-text, #c8cfda); font-size:12px; cursor:pointer; }
 .ntx-oai-chat-buttons button:hover { filter:brightness(1.3); }
+.ntx-oai-chat-buttons .ntx-oai-pick-button { display:flex; align-items:center; justify-content:center; gap:5px; padding:0 8px; }
+.ntx-oai-pick-label { flex:none; }
+.ntx-oai-pick-id { min-width:0; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; direction:rtl;
+    font-family:monospace; color:#9cf; }
 .ntx-oai-pick { position:fixed; z-index:10000; width:560px; max-width:90vw; max-height:60vh; overflow-y:auto;
     background:var(--comfy-menu-bg, #202020); color:var(--input-text, #c8cfda); border:1px solid var(--border-color, #3a4150);
     border-radius:6px; box-shadow:0 4px 16px #0008; font-size:12px; font-family:sans-serif; padding:4px 0; }
