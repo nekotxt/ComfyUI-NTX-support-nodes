@@ -35,6 +35,7 @@ import os
 import re
 import threading
 
+from datetime import datetime
 from pathlib import Path
 
 import aiohttp
@@ -212,6 +213,9 @@ def transcript(turns: list[dict]) -> str:
 #                                                   "assistant": {"text": "...", "reasoning": "...", "model": "..."},
 #                                                   "context": [turns], "created": "..."}, ...}}
 # "context" (root exchanges only) holds the conversation that came from the node's history input before it.
+# The node's Duplicate button copies an exchange as its next sibling, with the prompt and answer as edited in its dialog:
+# the copy also holds "copied_from" (the source id) and, when its text differs from the model's roll, "edited": true.
+# Stored exchanges are never changed in place.
 # "head" is the exchange saved last: opening the chat starts from there, and the LLM Chat panel shows the path to it.
 # Linear chats (version 1) are read as a single chain 1, 1.1, 1.1.1 ... and rewritten as trees on the first new exchange.
 
@@ -253,6 +257,10 @@ def clean_entry(entry) -> dict | None:
         clean["context"] = context
     if entry.get("created"):
         clean["created"] = str(entry["created"])
+    if isinstance(entry.get("copied_from"), str) and CHAT_ID_RE.fullmatch(entry["copied_from"]):
+        clean["copied_from"] = entry["copied_from"]
+    if entry.get("edited"):
+        clean["edited"] = True
     return clean
 
 def empty_tree() -> dict:
@@ -342,6 +350,42 @@ def set_head(name: str, chat_id: str) -> dict:
         save_tree(name, tree)
         return tree
 
+def duplicate_exchange(name: str, chat_id: str, user_text: str | None = None, answer_text: str | None = None) -> dict:
+    """Copy exchange chat_id (or, for a linear chat, its last one) as the next child of its parent, with the prompt and
+    the answer replaced by user_text / answer_text when given, and make the copy the chat's saved exchange.
+    An answer that changes loses its reasoning and its 'stopped' mark (they belonged to the model's roll); an empty
+    answer leaves the copy without one. Returns the copy's id."""
+    with tree_lock(name):
+        tree = load_tree(name)
+        source_id = effective_chat_id(tree, chat_id)
+        if not source_id:
+            raise ValueError("No exchange to duplicate: Pick one first")
+        check_chat_id(tree, name, source_id)
+        source = tree["nodes"][source_id]
+        copy = json.loads(json.dumps(source))                       # the image refs and the context are copied as they are
+        edited = bool(source.get("edited"))
+        if user_text is not None and str(user_text) != source["user"]["text"]:
+            copy["user"]["text"] = str(user_text)
+            edited = True
+        old_answer = (source.get("assistant") or {}).get("text", "")
+        if answer_text is not None and str(answer_text) != old_answer:
+            edited = True
+            if str(answer_text).strip():
+                copy["assistant"] = {"text": str(answer_text), **({"model": source["assistant"]["model"]}
+                                     if (source.get("assistant") or {}).get("model") else {})}
+            else:
+                copy.pop("assistant", None)                         # an empty answer would reach the model as an empty message
+        copy["copied_from"] = source_id
+        copy["created"] = datetime.now().isoformat(timespec="seconds")
+        copy.pop("edited", None)
+        if edited:
+            copy["edited"] = True
+        new_id = next_child_id(tree, parent_id(source_id))
+        tree["nodes"][new_id] = clean_entry(copy)
+        tree["head"] = new_id
+        save_tree(name, tree)
+        return {"id": new_id, "source": source_id}
+
 def effective_chat_id(tree: dict, chat_id: str) -> str:
     """The exchange the next one follows: chat_id, or for a linear chat not yet rewritten as a tree, its last exchange."""
     chat_id = (chat_id or "").strip()
@@ -375,7 +419,8 @@ def tree_summary(tree: dict) -> dict:
         nodes.append({"id": chat_id, "user": clip(entry["user"]["text"], 120),
                       "answer": clip((entry.get("assistant") or {}).get("text", ""), 120),
                       "images": len(entry["user"].get("images", [])), "children": children.get(chat_id, 0),
-                      "created": entry.get("created", "")})
+                      "created": entry.get("created", ""), "copied_from": entry.get("copied_from", ""),
+                      "edited": bool(entry.get("edited"))})
     return {"head": tree["head"], "legacy": bool(tree.get("legacy")), "nodes": nodes}
 
 # ===== STREAMING REQUEST ==================================================================================================================
@@ -547,6 +592,40 @@ async def llm_chat_tree(request):
     try:
         tree = await asyncio.to_thread(load_tree, request.query.get("name", ""))
         return web.json_response(tree_summary(tree))
+    except Exception as e:
+        return error_response(e)
+
+@PromptServer.instance.routes.get(f"/{API_PREFIX}/llm_chat/exchange")
+async def llm_chat_exchange(request):
+    """The full text of one exchange ({name, id}; an empty id = a linear chat's last exchange), for the Duplicate dialog."""
+    def read(name, chat_id):
+        tree = load_tree(name)
+        chat_id = effective_chat_id(tree, chat_id)
+        if not chat_id:
+            raise ValueError("No exchange to duplicate: Pick one first")
+        check_chat_id(tree, name, chat_id)
+        entry = tree["nodes"][chat_id]
+        answer = entry.get("assistant") or {}
+        return {"id": chat_id, "user": entry["user"]["text"], "answer": answer.get("text", ""),
+                "reasoning": bool(answer.get("reasoning")), "model": answer.get("model", ""),
+                "images": len(entry["user"].get("images", [])), "context": len(entry.get("context", [])),
+                "edited": bool(entry.get("edited"))}
+    try:
+        return web.json_response(await asyncio.to_thread(read, request.query.get("name", ""), request.query.get("id", "").strip()))
+    except Exception as e:
+        return error_response(e)
+
+@PromptServer.instance.routes.post(f"/{API_PREFIX}/llm_chat/duplicate")
+async def llm_chat_duplicate(request):
+    """Copy {name, chat_id} as its next sibling with {user, answer} as its texts (absent = unchanged); the copy becomes
+    the chat's saved exchange. Answers {id, source}."""
+    data = await request.json()
+    try:
+        user = data.get("user")
+        answer = data.get("answer")
+        result = await asyncio.to_thread(duplicate_exchange, str(data.get("name") or ""), str(data.get("chat_id") or "").strip(),
+                                         None if user is None else str(user), None if answer is None else str(answer))
+        return web.json_response(result)
     except Exception as e:
         return error_response(e)
 

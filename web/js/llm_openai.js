@@ -104,7 +104,7 @@ async function fetchJson(url, options) {
     return data;
 }
 
-/** The exchanges of a chat: {head, legacy, nodes: [{id, user, answer, images, children, created}]} */
+/** The exchanges of a chat: {head, legacy, nodes: [{id, user, answer, images, children, created, copied_from, edited}]} */
 function fetchTree(name) {
     return fetchJson(`/${API_PREFIX}/llm_chat/tree?name=${encodeURIComponent(name)}`);
 }
@@ -114,6 +114,97 @@ function postHead(name, chatId) {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({ name, chat_id: chatId }),
+    });
+}
+
+/** The full text of one exchange: {id, user, answer, reasoning, model, images, context, edited} */
+function fetchExchange(name, chatId) {
+    return fetchJson(`/${API_PREFIX}/llm_chat/exchange?name=${encodeURIComponent(name)}&id=${encodeURIComponent(chatId)}`);
+}
+
+/** Copy the exchange as its next sibling with the given texts; the copy becomes the saved exchange. Answers {id, source} */
+function postDuplicate(name, chatId, user, answer) {
+    return fetchJson(`/${API_PREFIX}/llm_chat/duplicate`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name, chat_id: chatId, user, answer }),
+    });
+}
+
+/** A modal dialog to edit the prompt and the answer of the copy of an exchange. Resolves to {user, answer}, or null
+ *  when cancelled. Nothing is written until the caller sends them */
+function showDuplicateDialog(name, exchange) {
+    return new Promise((resolve) => {
+        const overlay = document.createElement("div");
+        overlay.className = "ntx-oai-dup-overlay";
+        const panel = document.createElement("div");
+        panel.className = "ntx-oai-dup";
+        overlay.append(panel);
+
+        const title = document.createElement("div");
+        title.className = "ntx-oai-dup-title";
+        title.textContent = `Duplicate exchange ${exchange.id} of "${name}"`;
+        const notes = [
+            "The copy is added next to it (same parent) and becomes the current exchange; the original is not changed.",
+            exchange.images ? `Its ${exchange.images} image(s) are kept (at run time the node's image inputs replace them).` : "",
+            exchange.context ? `The ${exchange.context} message(s) from the history input before it are kept.` : "",
+            exchange.reasoning ? "Changing the answer drops its reasoning, which belonged to the model's answer." : "",
+            "An empty answer leaves the copy without one: the next prompt is then joined to this one.",
+        ].filter(Boolean);
+        const info = document.createElement("div");
+        info.className = "ntx-oai-dup-info";
+        info.textContent = notes.join("\n");
+
+        const field = (label, value) => {
+            const box = document.createElement("label");
+            box.className = "ntx-oai-dup-field";
+            const caption = document.createElement("span");
+            caption.textContent = label;
+            const area = document.createElement("textarea");
+            area.value = value;
+            area.spellcheck = false;
+            box.append(caption, area);
+            panel.append(box);
+            return area;
+        };
+        panel.append(title, info);
+        const userArea = field("Prompt", exchange.user ?? "");
+        const answerArea = field(`Answer${exchange.model ? ` (${exchange.model})` : ""}`, exchange.answer ?? "");
+
+        const buttons = document.createElement("div");
+        buttons.className = "ntx-oai-dup-buttons";
+        const cancel = document.createElement("button");
+        cancel.type = "button";
+        cancel.textContent = "Cancel";
+        const ok = document.createElement("button");
+        ok.type = "button";
+        ok.className = "ntx-oai-dup-ok";
+        ok.textContent = "Create copy";
+        ok.title = "Ctrl+Enter";
+        buttons.append(cancel, ok);
+        panel.append(buttons);
+
+        const finish = (result) => {
+            overlay.remove();
+            resolve(result);
+        };
+        cancel.onclick = () => finish(null);
+        ok.onclick = () => finish({ user: userArea.value, answer: answerArea.value });
+        overlay.addEventListener("pointerdown", (e) => { if (e.target === overlay) finish(null); });
+        // keys stay in the dialog: the canvas must not see typing (shortcuts, Delete removing the node ...)
+        for (const type of ["keydown", "keyup", "keypress"]) {
+            overlay.addEventListener(type, (e) => {
+                e.stopPropagation();
+                if (type !== "keydown") return;
+                if (e.key === "Escape") finish(null);
+                else if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) { e.preventDefault(); ok.click(); }
+            });
+        }
+        for (const type of ["wheel", "paste", "copy", "cut"]) overlay.addEventListener(type, (e) => e.stopPropagation());
+
+        document.body.append(overlay);
+        userArea.focus();
+        userArea.setSelectionRange(0, 0);
     });
 }
 
@@ -157,9 +248,10 @@ function showPickPopup(event, name, tree, currentId, onPick) {
         "Clear chat_id: the next run starts a new branch from the beginning");
     for (const n of tree.nodes) {
         const marks = [n.id === currentId ? "current" : "", n.id === tree.head ? "saved" : "",
+                       n.copied_from ? `${n.edited ? "edited copy" : "copy"} of ${n.copied_from}` : "",
                        n.images ? `${n.images} image(s)` : "", n.children ? `${n.children} repl${n.children === 1 ? "y" : "ies"}` : ""]
             .filter(Boolean).join(", ");
-        row(n.id, n.id.split(".").length - 1, `${n.id}  ${n.user || "(no text)"}`, `→ ${n.answer || "(no answer)"}`,
+        row(n.id, n.id.split(".").length - 1, `${n.id}${n.edited ? " ✎" : ""}  ${n.user || "(no text)"}`, `→ ${n.answer || "(no answer)"}`,
             `${n.id}${marks ? ` (${marks})` : ""}${n.created ? `\n${n.created}` : ""}\n\nYou: ${n.user}\n\nAnswer: ${n.answer}`);
     }
 
@@ -182,6 +274,11 @@ async function confirmDialog(title, message) {
     const dialog = app.extensionManager?.dialog;
     if (typeof dialog?.confirm === "function") return (await dialog.confirm({ title, message, type: "default" })) === true;
     return window.confirm(`${title}\n\n${message}`);
+}
+
+// node.graph stays set on a removed node: only the graph's own lookup tells a live node apart
+function isNodeAlive(node) {
+    return !!node?.graph && node.graph.getNodeById(node.id) === node;
 }
 
 function setWidgetValue(node, widget, value) {
@@ -264,7 +361,7 @@ app.registerExtension({
         const row = document.createElement("div");
         pickRow.className = row.className = "ntx-oai-chat-buttons";
         panel.append(pickRow, row);
-        let newPending = false;
+        let newPending = false, duplicatePending = false;
         const actions = {
             New: ["Give this node a new, unused chat name (the next run starts it)",
                 async () => {
@@ -289,6 +386,38 @@ app.registerExtension({
                 }],
             Load: ["Pick one of the saved chats: the next run continues from its saved exchange",
                 (e) => pickChat(e, (name) => openChat(name))],
+            Duplicate: ["Copy the current exchange (the one on the Pick button) next to it, editing its prompt and answer first: "
+                        + "the copy becomes the current exchange. The original is never changed", async () => {
+                const name = chatName();
+                if (!name) {
+                    toast("info", "Duplicate", "No chat name: press New or Load first.");
+                    return;
+                }
+                if (duplicatePending) return;               // its dialog is already open
+                duplicatePending = true;
+                try {
+                    let exchange;
+                    try {
+                        exchange = await fetchExchange(name, chatId());
+                    } catch (err) {
+                        toast("info", "Duplicate", String(err.message ?? err));
+                        return;
+                    }
+                    const edit = await showDuplicateDialog(name, exchange);
+                    if (!edit || !isNodeAlive(node)) return;
+                    try {
+                        const { id } = await postDuplicate(name, exchange.id, edit.user, edit.answer);
+                        if (chatName() !== name) return;    // the chat was switched meanwhile: the copy stays in its file
+                        if (idWidget) setWidgetValue(node, idWidget, id);
+                        setLastTurn(name, id);              // nothing new to save until the next run
+                        toast("success", "Exchange duplicated", `${exchange.id} copied as ${id} of "${name}": the next run continues from it`);
+                    } catch (err) {
+                        toast("error", "Duplicate failed", String(err.message ?? err));
+                    }
+                } finally {
+                    duplicatePending = false;
+                }
+            }],
             Save: ["Keep the exchange the latest run recorded: the next run continues from it (chat_id). "
                    + "'Save *' = the latest run recorded an exchange that is not kept yet", async () => {
                 const name = chatName(), last = lastTurn();
@@ -432,6 +561,22 @@ const CSS = `
 .ntx-oai-pick-row.current { border-left-color:#6af; background:rgba(80,140,255,.15); }
 .ntx-oai-pick-title, .ntx-oai-pick-sub { white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
 .ntx-oai-pick-sub { opacity:.6; font-size:11px; }
+.ntx-oai-dup-overlay { position:fixed; inset:0; z-index:10000; background:#0006; display:flex; align-items:center; justify-content:center; }
+.ntx-oai-dup { width:720px; max-width:92vw; height:80vh; display:flex; flex-direction:column; gap:8px; padding:12px;
+    background:var(--comfy-menu-bg, #202020); color:var(--input-text, #c8cfda); border:1px solid var(--border-color, #3a4150);
+    border-radius:8px; box-shadow:0 6px 24px #000a; font-size:12px; font-family:sans-serif; box-sizing:border-box; }
+.ntx-oai-dup-title { font-size:14px; font-weight:600; }
+.ntx-oai-dup-info { white-space:pre-line; opacity:.65; font-size:11px; }
+.ntx-oai-dup-field { display:flex; flex-direction:column; gap:3px; flex:1; min-height:0; }
+.ntx-oai-dup-field span { opacity:.75; }
+.ntx-oai-dup-field textarea { flex:1; min-height:60px; resize:none; box-sizing:border-box; padding:6px; font-size:12px;
+    font-family:sans-serif; background:var(--comfy-input-bg, #1e232c); color:var(--input-text, #c8cfda);
+    border:1px solid var(--border-color, #3a4150); border-radius:4px; }
+.ntx-oai-dup-buttons { display:flex; justify-content:flex-end; gap:6px; }
+.ntx-oai-dup-buttons button { padding:4px 14px; border:1px solid var(--border-color, #3a4150); border-radius:6px; cursor:pointer;
+    background:var(--comfy-input-bg, #1e232c); color:var(--input-text, #c8cfda); font-size:12px; }
+.ntx-oai-dup-buttons button:hover { filter:brightness(1.3); }
+.ntx-oai-dup-buttons .ntx-oai-dup-ok { border-color:#6af; }
 `;
 let cssInjected = false;
 function injectCss() {

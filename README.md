@@ -3322,6 +3322,9 @@ whatever the `history` input brings (that history is recorded with the root).
 - **Rerolling** with the same `chat_id` records siblings: `2.1`, `2.2`, `2.3`…, each one kept.
 - **Save** keeps the exchange just rolled: it becomes `chat_id`, so the next run is its reply.
 - **Pick** moves `chat_id` to any recorded exchange, to go back and branch from an earlier point.
+- **Duplicate** copies the current exchange as its next sibling, after editing its prompt and answer:
+  `2.3.3` copied with 2.3.1–2.3.6 already there becomes `2.3.7`, and the next run replies to it. Recorded
+  exchanges are never changed in place: to change a copy again, duplicate it again.
 
 For example: roll `1`, change the prompt and roll `2`, Save (`chat_id` = `2`); write the next prompt
 and roll `2.1`, reroll `2.2`, Save (`chat_id` = `2.2`); the next prompt is sent after `2` and `2.2`
@@ -3333,7 +3336,7 @@ sent). A root exchange keeps a copy of the images it was sent with, for referenc
 
 Since only the conversation down to `chat_id` matters, new branches recorded in the file do not make
 the node run again: queueing the workflow for downstream changes reuses the cached answer. Changing
-`chat_id` (Save, Pick) does.
+`chat_id` (Save, Pick, Duplicate) does.
 
 Chats saved before branches existed are linear lists; they are read as a single chain `1`, `1.1`,
 `1.1.1`…, continued from their last message, and rewritten in the new format at the next run. The LLM
@@ -3360,7 +3363,7 @@ With an empty `chat_name` nothing is recorded and the node only follows its `his
 | `timeout` | INT | Seconds to wait for the answer, `5` to `3600`, default `300`. |
 | `extra_body` | STRING (multiline) | A JSON object merged into the request, overriding the fields above. A `null` value removes a field. Empty = nothing added. |
 | `chat_name` | STRING (optional) | The chat file every run is recorded in (see *Chats with branches*). Empty = nothing recorded; only `history` is the context. |
-| `chat_id` | STRING (optional) | The exchange the next run continues from, e.g. `2.2`. Empty = a new root. Set by **Save** and **Pick**. The widget is hidden, so it cannot be changed by hand: its value is shown on the **Pick** button. |
+| `chat_id` | STRING (optional) | The exchange the next run continues from, e.g. `2.2`. Empty = a new root. Set by **Save**, **Pick** and **Duplicate**. The widget is hidden, so it cannot be changed by hand: its value is shown on the **Pick** button. |
 
 ### Outputs
 
@@ -3380,6 +3383,14 @@ With an empty `chat_name` nothing is recorded and the node only follows its `his
   stay in their file, and **Load** reopens them.
 - **Load** — picks one of the saved chats; `chat_id` becomes its saved exchange (for an old linear
   chat, its last message).
+- **Duplicate** — opens a dialog with the prompt and the answer of the current exchange (the one on
+  **Pick**), both editable. **Create copy** (or **Ctrl+Enter**) records the copy next to the original
+  (same parent, the next free number) and makes it `chat_id` and the chat's saved exchange; **Cancel**,
+  **Escape** or a click outside records nothing. The copy keeps the images of a root exchange and
+  the `history` it started from. A changed answer loses its reasoning, which belonged to the model's
+  answer; an empty answer leaves the copy without one, so the next prompt is joined to its prompt. The
+  copy only, never the original: what was replied to it stays consistent. In the **Pick** list a copy
+  says which exchange it came from, and one whose text was changed is marked **✎** (*edited copy*).
 - **Save** — sets `chat_id` to the exchange the latest run recorded, so the next run replies to it,
   and marks it as the chat's saved exchange. It reads **Save \*** while the latest run recorded an
   exchange that is not `chat_id` yet.
