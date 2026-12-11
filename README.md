@@ -3314,6 +3314,14 @@ When images are connected, the message sent is a list of parts: every image firs
 ratio; it is only scaled down when its long side exceeds `max_image_size`. Images need a model with
 vision support; a text-only model usually answers with an error.
 
+Videos (IMAGE batches on the `video` slots) are sent as a selection of their frames: `parsed_fps`
+frames for each second of a clip played at `video_fps`, starting from the first frame. When that
+would make more than `video_max_frames` frames, exactly `video_max_frames` are sent instead, spread
+evenly from the first frame to the last (a 240-frame clip with a cap of 5 gives the frames 0, 60,
+120, 179 and 239). Once a video is connected, every image is labelled `Reference image i:` and every
+video `Reference video k (n frame(s) of a d s clip, in time order):`, each of its frames after its
+timestamp.
+
 Optional request fields are sent only when set, so that the server's own defaults apply otherwise:
 `temperature` when it is `0` or more, `max_tokens` when it is above `0`, `seed` when it is above
 `0`, `model` when not empty (some local servers answer with whichever model is loaded). Anything
@@ -3386,6 +3394,10 @@ With an empty `chat_name` nothing is recorded and the node only follows its `his
 | `extra_body` | STRING (multiline) | A JSON object merged into the request, overriding the fields above. A `null` value removes a field. Empty = nothing added. |
 | `chat_name` | STRING (optional) | The chat file every run is recorded in (see *Chats with branches*). Empty = nothing recorded; only `history` is the context. |
 | `chat_id` | STRING (optional) | The exchange the next run continues from, e.g. `2.2`. Empty = a new root. Set by **Save**, **Pick** and **Duplicate**. The widget is hidden, so it cannot be changed by hand: its value is shown on the **Pick** button. |
+| `video0`, `video1`, … | IMAGE (optional) | A growing list of video slots (up to 8), each taking the frames of a video as an IMAGE batch. Sampled as described above. |
+| `video_fps` | FLOAT (optional) | Frame rate of the connected videos, `1` to `240`, default `24`: it turns frame numbers into seconds. |
+| `parsed_fps` | FLOAT (optional) | Frames sent for each second of video, `0.1` to `60`, default `1`. At or above `video_fps`, every frame is sent. |
+| `video_max_frames` | INT (optional) | The most frames sent for each video, `0` to `1024`, default `0` (no cap). When `parsed_fps` would send more, this many are sent, spread evenly from the first frame to the last. |
 
 ### Outputs
 

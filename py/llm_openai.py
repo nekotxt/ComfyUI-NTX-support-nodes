@@ -115,9 +115,10 @@ def split_videos(video_inputs: dict) -> list:
     return [video_inputs[name] for name in sorted(video_inputs, key=lambda n: int(n.removeprefix("video") or 0))
             if video_inputs[name] is not None]
 
-def sample_video(frames, video_fps: float, parsed_fps: float) -> list[tuple[float, object]]:
+def sample_video(frames, video_fps: float, parsed_fps: float, max_frames: int = 0) -> list[tuple[float, object]]:
     """(time in seconds, frame) pairs, parsed_fps frames for each second of a video played at video_fps.
-    A parsed_fps at or above video_fps keeps every frame."""
+    A parsed_fps at or above video_fps keeps every frame. When that makes more than max_frames (0 = no cap),
+    max_frames frames are taken instead, spread evenly from the first frame to the last."""
     total = int(frames.shape[0])
     step = max(video_fps, 0.001) / max(parsed_fps, 0.001)
     if step <= 1:
@@ -127,6 +128,8 @@ def sample_video(frames, video_fps: float, parsed_fps: float) -> list[tuple[floa
         while (i := round(k * step)) < total:
             indices.append(i)
             k += 1
+    if 0 < max_frames < len(indices):
+        indices = [0] if max_frames == 1 else [round(k * (total - 1) / (max_frames - 1)) for k in range(max_frames)]
     return [(i / max(video_fps, 0.001), frames[i]) for i in indices]
 
 def format_seconds(t: float) -> str:
@@ -134,7 +137,8 @@ def format_seconds(t: float) -> str:
     s = f"{t:.2f}".rstrip("0")
     return s + "0" if s.endswith(".") else s
 
-def labelled_media(images: list, videos: list, video_fps: float, parsed_fps: float, to_url) -> list[tuple[str, str]]:
+def labelled_media(images: list, videos: list, video_fps: float, parsed_fps: float, max_frames: int,
+                   to_url) -> list[tuple[str, str]]:
     """(label, data URL) pairs in sending order. Images alone go unlabelled, as always; once a video is
     connected every image is labelled 'Reference image i:' and every video 'Reference video k (...):', each of
     its frames after its timestamp, so the model can tell the pictures from the clips (and the prompt can name them)."""
@@ -142,7 +146,7 @@ def labelled_media(images: list, videos: list, video_fps: float, parsed_fps: flo
         return [("", to_url(img)) for img in images]
     media = [(f"Reference image {i}:", to_url(img)) for i, img in enumerate(images, 1)]
     for k, frames in enumerate(videos, 1):
-        samples = sample_video(frames, video_fps, parsed_fps)
+        samples = sample_video(frames, video_fps, parsed_fps, max_frames)
         duration = format_seconds(frames.shape[0] / max(video_fps, 0.001))
         header = f"Reference video {k} ({len(samples)} frame(s) of a {duration} s clip, in time order):"
         for j, (t, frame) in enumerate(samples):
@@ -318,11 +322,12 @@ class OpenAIChat(io.ComfyNode):
                 io.Float.Input("video_fps", default=24.0, min=1.0, max=240.0, step=0.01, round=0.001, optional=True,
                     tooltip="Frame rate of the videos connected to the video inputs: it turns frame numbers into seconds."),
                 io.Float.Input("parsed_fps", default=1.0, min=0.1, max=60.0, step=0.1, round=0.01, optional=True,
-                    tooltip="Frames sent to the model for each second of video. A value at or above video_fps sends every frame."),
+                    tooltip="Frames sent to the model for each second of video. A value at or above video_fps sends every frame. "
+                            "Capped by video_max_frames."),
                 io.Autogrow.Input("videos", template=io.Autogrow.TemplatePrefix(
                     io.Image.Input("video", optional=True,
-                        tooltip="The frames of a video (an IMAGE batch). parsed_fps frames per second of it are sent, each after "
-                                "its timestamp, under the label 'Reference video k'; images are then labelled 'Reference image i'."),
+                        tooltip="The frames of a video (an IMAGE batch). parsed_fps frames per second of it are sent (at most "
+                                "video_max_frames), each after its timestamp, under the label 'Reference video k'; images are then labelled 'Reference image i'."),
                     prefix="video", min=1, max=8,
                 )),
                 # the last widget, so the positional values of older workflows still line up
@@ -330,6 +335,11 @@ class OpenAIChat(io.ComfyNode):
                     tooltip="The exchange of the chat this run continues from (e.g. 2.2: the conversation 2 -> 2.2); the run is "
                             "recorded as its next child (2.2.1, 2.2.2 ...). Empty = a new root, after the 'history' input. "
                             "Set by Save (the exchange just rolled) and Pick."),
+                # after chat_id, so the positional values of older workflows still line up; chat_id is hidden, so it
+                # shows right under parsed_fps
+                io.Int.Input("video_max_frames", default=0, min=0, max=1024, optional=True,
+                    tooltip="The most frames sent for each video. When parsed_fps would send more, this many are sent "
+                            "instead, spread evenly from the first frame to the last. 0 = no cap."),
             ],
             outputs=[
                 io.String.Output("text"),
@@ -353,7 +363,8 @@ class OpenAIChat(io.ComfyNode):
     def execute(cls, base_url, api_key, model, system_prompt, prompt, temperature, max_tokens, seed,
                 split_thinking, max_image_size, image_format, timeout, extra_body,
                 chat_name="", images: io.Autogrow.Type = None, videos: io.Autogrow.Type = None,
-                video_fps=24.0, parsed_fps=1.0, history=None, parameters=None, chat_id="") -> io.NodeOutput:
+                video_fps=24.0, parsed_fps=1.0, history=None, parameters=None, chat_id="",
+                video_max_frames=0) -> io.NodeOutput:
         # llm_chat imports this module: imported late
         from .llm_chat import (add_exchange, chat_path, check_chat_id, effective_chat_id, load_tree, merge_same_role,
                                messages_to_turns, path_turns, save_data_url_image, turns_to_messages)
@@ -385,7 +396,7 @@ class OpenAIChat(io.ComfyNode):
         video_list = split_videos(videos or {})
         system_prompt = fill_parameters(system_prompt, parameters)
         prompt = fill_parameters(prompt, parameters)
-        media = labelled_media(image_list, video_list, video_fps, parsed_fps,
+        media = labelled_media(image_list, video_list, video_fps, parsed_fps, video_max_frames,
                                lambda img: image_to_data_url(img, max_image_size, image_format))
         # a chat's media always sit in the message of its root exchange, rebuilt from the current inputs at every run
         # (none connected = none sent); the new message carries only the prompt
@@ -397,7 +408,7 @@ class OpenAIChat(io.ComfyNode):
         body = build_body(with_system(system_prompt, merge_same_role([*past, turn])), model, temperature, max_tokens, seed, extra_body)
 
         sizes = [tuple(img.shape[:2]) for img in image_list]
-        frames = [f"{len(sample_video(v, video_fps, parsed_fps))}/{v.shape[0]}" for v in video_list]
+        frames = [f"{len(sample_video(v, video_fps, parsed_fps, video_max_frames))}/{v.shape[0]}" for v in video_list]
         logger.info(f"OpenAIChat: {url} model={body.get('model', '<server default>')} "
                     f"history={len(past)}{f' (chat {chat_name!r} at {parent!r})' if parent else ''} "
                     f"images={sizes}{f' video frames={frames}' if frames else ''} key={'yes' if key else 'no'}")

@@ -528,8 +528,9 @@ app.registerExtension({
         }
 
         // the video settings came after chat_name, and chat_id after them: kept in that order (below the buttons),
-        // so the positional widget values of older workflows (..., extra_body, chat_name, video_fps, parsed_fps) still match
-        for (const name of ["video_fps", "parsed_fps", "chat_id"]) {
+        // so the positional widget values of older workflows (..., extra_body, chat_name, video_fps, parsed_fps) still match.
+        // video_max_frames came last of all; chat_id is hidden, so it shows right under parsed_fps
+        for (const name of ["video_fps", "parsed_fps", "chat_id", "video_max_frames"]) {
             const w = node.widgets.find((w) => w.name === name);
             if (!w) continue;
             node.widgets.splice(node.widgets.indexOf(w), 1);
