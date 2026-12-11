@@ -187,6 +187,28 @@ Right-click menu options on the empty canvas:
 Each command is one undoable step (**Ctrl+Z**) and ends with a toast giving the number of
 changes.
 
+### Restart ComfyUI
+
+Restarts the ComfyUI server from the canvas, without going through ComfyUI-Manager's dialog.
+
+Right-click menu option on the empty canvas:
+
+- **❗ Restart ComfyUI** — marked with a red exclamation mark; asks for confirmation (warning how many jobs are running or queued,
+  since a restart drops them), restarts the server, waits for it to come back and then reloads
+  the page, so the frontend and every addon's JavaScript are loaded fresh.
+
+The entry is the last one of the **NTX-support-nodes** section of the canvas menu. ComfyUI has
+no restart of its own: the restart is performed by
+[ComfyUI-Manager](https://github.com/Comfy-Org/ComfyUI-Manager) (its `/manager/reboot` route, or
+`/v2/manager/reboot` on newer versions), so the entry only appears when the Manager is installed
+— or when running inside the ComfyUI desktop app, whose own restart is used instead. The
+Manager's `security_level` must be `normal` or looser, otherwise it refuses and a toast says so.
+
+The restarted server keeps the original command-line options. When ComfyUI was started from a
+console with `python main.py`, the Manager restarts it by launching a new process: the server
+keeps printing to the same window, but the window returns to its prompt and **Ctrl+C** may no
+longer stop it.
+
 ### Change output to UE broadcast
 
 Turns the outputs of a node into **Anything Everywhere** broadcasts (from the
